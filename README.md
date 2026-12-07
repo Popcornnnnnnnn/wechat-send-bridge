@@ -9,7 +9,8 @@
 
 | 组件 | 作用 | 是否碰微信进程 |
 | --- | --- | --- |
-| `wxsend` | macOS 原生小程序，用 CGEvent 驱动**官方**微信 UI：搜索/打开会话 → Vision OCR 校验标题 → 粘贴 → 点发送 | 只发合成键鼠事件，不注入 |
+| `wxsend` | macOS 原生小程序，用 CGEvent + Accessibility 驱动**官方**微信 UI：AX 侧边栏/搜索选会话 → OCR/AX 校验标题 → 粘贴文本或隔离目录发文件/暂存草稿 → `flock` 串行锁 | 只发合成键鼠与读 AX，不注入 |
+| `outbox` (`src/outbox.py`) | 零外部依赖的本地 JSON 出站队列（`queue/`、`archive/`、`failed/`，`0700`/`0600` 权限与单消费者 `flock`），支持草稿暂存与附件校验 | 不碰，按序调用 `wxsend json` |
 | `guard` (`src/guard.py`) | 零外部依赖（Python 3.9+ stdlib + SQLite）的出站安全闸门：白名单、频控配额、去重/防群发、静默时段、熔断器、人工审批队列 | 不碰 |
 | `bridge` (`src/bridge.py`) | 本地 HTTP 桥 + 拟人延迟工作线程 + 实时看板，支持 `onebot` 或 `wxsend` 传输 | 不碰，只调发送接口 |
 
@@ -36,16 +37,31 @@ make test && make sanitize
 
 ## 用法
 
-### 1. `wxsend` 冒烟与 Vision OCR 标题校验
+### 1. `wxsend` 冒烟、AX 发现、草稿暂存与发图/文件
 
 ```bash
-# 只读检查窗口与当前聊天标题（需要「屏幕录制」权限）
+# 只读检查窗口、AX 会话列表与当前聊天标题
 ./wxsend bounds
+./wxsend chats
 ./wxsend header
 ./wxsend verify "File Transfer"
 
-# 发给自己（默认开启 OCR 校验与 HID 空闲检查）
+# 发给自己（默认 WS_OPEN_MODE=auto 与 WS_VERIFY_TARGET=auto，含全局 GUI flock）
 printf '{"target":"filehelper","display_name":"File Transfer","body":"smoke"}' | ./wxsend json
+
+# 仅暂存草稿不发送（支持 stage 命令或 draft_only / mode=stage）
+printf '{"target":"filehelper","display_name":"File Transfer","body":"draft","draft_only":true}' | ./wxsend json
+
+# 附件发送（验证非软链常规文件 <=9 个 / <=100 MiB 后隔离复制到 0700 临时目录）
+./wxsend send-file /path/to/image.png
+```
+
+### 1b. 本地 JSON Outbox 队列（`src/outbox.py`）
+
+```bash
+python3 src/outbox.py enqueue --target filehelper --display-name "File Transfer" --body "queued smoke"
+python3 src/outbox.py status
+python3 src/outbox.py drain
 ```
 
 ### 2. 起桥 + 拟人延迟队列 + 实时看板
@@ -133,7 +149,7 @@ else:
 
 ### `wxsend` 运行参数
 
-详见 [docs/TRANSPORT.md](docs/TRANSPORT.md)（含 `WS_VERIFY_TARGET`、`WS_OPEN_MODE`、`WS_USE_CMDF`、`WS_MIN_IDLE_SEC`、`WS_JITTER_PCT`、`WS_HEADER_*` 及退出码 `2..7`）。
+详见 [docs/TRANSPORT.md](docs/TRANSPORT.md)（含 `WS_VERIFY_TARGET`、`WS_OPEN_MODE`、`WS_SUBMIT_MODE`、`WS_DRAFT_ONLY`、`WS_GUI_LOCK_*`、`WS_ATTACH_*`、`WS_TITLEBAR_*`、`WS_MIN_IDLE_SEC`、`WS_JITTER_PCT`、`WS_HEADER_*` 及退出码 `2..8`）。
 
 ## 文档
 
@@ -144,10 +160,11 @@ else:
 
 ## 状态
 
-- ✅ `wxsend` 支持 `bounds` / `header` / `verify` / `open` / `send` / `json`，默认启用单窗口 Apple Vision OCR 标题校验、HID 空闲检测与坐标/时间抖动
+- ✅ `wxsend` 支持 `bounds` / `chats` / `header` / `verify` / `open` / `send` / `stage` / `send-file` / `json`，支持 AX 侧边栏直选、OCR 空白帧检测与 AX 标题回退、`flock` 全局 GUI 锁、草稿暂存与隔离目录附件发送
+- ✅ `src/outbox.py` 提供纯 stdlib 文件队列（`0700`/`0600` 原子写入与单消费者 `flock` 排空）
 - ✅ `SendGuard` + `bridge.py` 已补齐白名单、多级配额、去重/防群发、静默时段、熔断器、人工审批队列及防 XSS 看板
-- ✅ `make test` 与 `make sanitize` 覆盖核心护栏、HTTP 桥、子进程传输与脱敏检查
-- ⚠️ `open` 的搜索步仍依赖显示名称与当前布局坐标；窗口小于 900×600、微信不在前台、用户正在键鼠操作或 OCR 标题不匹配时，`wxsend` 会直接拒绝发送
+- ✅ `make test` 与 `make sanitize` 覆盖核心护栏、Outbox 队列、`wxsend` 参数/锁/附件校验、HTTP 桥及脱敏检查
+- ⚠️ 风险仍以**行为风险**为主（参见 [SAFETY.md](SAFETY.md)）：UI 搜索/坐标仍受当前窗口尺寸与权限影响；窗口小于 900×600、微信不在前台、用户正在键鼠操作、AX 匹配存在同名歧义或标题校验失败时，`wxsend` 会直接拒绝发送
 
 ## 许可
 

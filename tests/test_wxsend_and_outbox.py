@@ -1,0 +1,488 @@
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Dict
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+WXSEND_BIN = REPO_ROOT / "wxsend"
+OUTBOX_SCRIPT = REPO_ROOT / "src" / "outbox.py"
+
+sys.path.insert(0, str(REPO_ROOT / "src"))
+from outbox import MAX_ATTACHMENTS_BYTES, OutboxLockError, OutboxQueue  # noqa: E402
+
+
+def _ensure_wxsend_built() -> Path:
+    if not WXSEND_BIN.exists():
+        subprocess.run(["make", "wxsend"], cwd=REPO_ROOT, check=True)
+    return WXSEND_BIN
+
+
+def _run_wxsend(
+    args: list[str],
+    stdin_text: str | None = None,
+    env_overrides: Dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    if env_overrides:
+        env.update(env_overrides)
+    return subprocess.run(
+        [str(WXSEND_BIN), *args],
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+    )
+
+
+class TestOutboxQueue(unittest.TestCase):
+    def test_enqueue_permissions_and_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "outbox"
+            attachment = Path(tmp) / "note.txt"
+            attachment.write_text("hello attachment", encoding="utf-8")
+
+            q = OutboxQueue(base)
+            for d in (q.base_dir, q.queue_dir, q.archive_dir, q.failed_dir):
+                self.assertEqual(stat.S_IMODE(d.stat().st_mode), 0o700)
+
+            item = q.enqueue(
+                target="filehelper",
+                body="draft body",
+                display_name="File Transfer",
+                attachments=[str(attachment)],
+                draft_only=True,
+                metadata={"source": "unit-test"},
+            )
+            queued_files = list(q.queue_dir.glob("*.json"))
+            self.assertEqual(len(queued_files), 1)
+            self.assertEqual(stat.S_IMODE(queued_files[0].stat().st_mode), 0o600)
+
+            listed = q.list_queue()
+            self.assertEqual(len(listed), 1)
+            self.assertEqual(listed[0]["id"], item["id"])
+            self.assertTrue(listed[0]["draft_only"])
+            self.assertEqual(listed[0]["attachments"], [str(attachment)])
+
+            st = q.status()
+            self.assertEqual(st["queued"], 1)
+            self.assertEqual(st["archived"], 0)
+            self.assertEqual(st["failed"], 0)
+            self.assertFalse(st["locked"])
+
+    def test_enqueue_rejects_invalid_attachments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            q = OutboxQueue(Path(tmp) / "outbox")
+
+            real_file = Path(tmp) / "real.txt"
+            real_file.write_text("payload", encoding="utf-8")
+            sym_file = Path(tmp) / "sym.txt"
+            sym_file.symlink_to(real_file)
+            sub_dir = Path(tmp) / "folder"
+            sub_dir.mkdir()
+
+            with self.assertRaises(ValueError):
+                q.enqueue("filehelper", "hi", attachments=[str(sym_file)])
+
+            with self.assertRaises(ValueError):
+                q.enqueue("filehelper", "hi", attachments=[str(Path(tmp) / "missing.txt")])
+
+            with self.assertRaises(ValueError):
+                q.enqueue("filehelper", "hi", attachments=["relative/file.txt"])
+
+            with self.assertRaises(ValueError):
+                q.enqueue("filehelper", "hi", attachments=[str(sub_dir)])
+
+            with self.assertRaises(ValueError):
+                q.enqueue("filehelper", "hi", attachments=[str(real_file)] * 10)
+
+            sparse = Path(tmp) / "oversize.bin"
+            with sparse.open("wb") as fh:
+                fh.truncate(MAX_ATTACHMENTS_BYTES + 1)
+            with self.assertRaises(ValueError):
+                q.enqueue("filehelper", "hi", attachments=[str(sparse)])
+
+            with self.assertRaises(ValueError):
+                q.enqueue("filehelper", "")
+
+    def test_atomic_drain_to_archive_and_failed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            q = OutboxQueue(Path(tmp) / "outbox")
+            item_sent = q.enqueue("filehelper", "msg-1", display_name="File Transfer")
+            item_staged = q.enqueue("filehelper", "msg-2", display_name="File Transfer", draft_only=True)
+            item_fail = q.enqueue("alice", "msg-3", display_name="Alice")
+
+            def fake_sender(item: Dict[str, Any]) -> Dict[str, Any]:
+                if item["id"] == item_sent["id"]:
+                    return {"state": "sent", "target": item["target"], "verify_method": "ax"}
+                if item["id"] == item_staged["id"]:
+                    return {"state": "staged", "target": item["target"], "verify_method": "ocr"}
+                return {"state": "failed", "detail": "header mismatch", "exit_code": 6}
+
+            summary = q.drain(sender=fake_sender)
+            self.assertEqual(summary["processed"], 3)
+            self.assertEqual(summary["succeeded"], 2)
+            self.assertEqual(summary["failed"], 1)
+            self.assertEqual(q.list_queue(), [])
+
+            st = q.status()
+            self.assertEqual(st["queued"], 0)
+            self.assertEqual(st["archived"], 2)
+            self.assertEqual(st["failed"], 1)
+
+            archived_sent = json.loads((q.archive_dir / f"{item_sent['id']}.json").read_text("utf-8"))
+            self.assertEqual(archived_sent["status"], "sent")
+            self.assertEqual(stat.S_IMODE((q.archive_dir / f"{item_sent['id']}.json").stat().st_mode), 0o600)
+
+            archived_staged = json.loads((q.archive_dir / f"{item_staged['id']}.json").read_text("utf-8"))
+            self.assertEqual(archived_staged["status"], "staged")
+
+            failed_item = json.loads((q.failed_dir / f"{item_fail['id']}.json").read_text("utf-8"))
+            self.assertEqual(failed_item["status"], "failed")
+            self.assertEqual(failed_item["error"], "header mismatch")
+            self.assertEqual(stat.S_IMODE((q.failed_dir / f"{item_fail['id']}.json").stat().st_mode), 0o600)
+
+    def test_drain_limit_corrupted_json_and_three_arg_sender(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            q = OutboxQueue(Path(tmp) / "outbox")
+            first = q.enqueue("filehelper", "first", display_name="File Transfer")
+            second = q.enqueue("filehelper", "second", display_name="File Transfer")
+
+            seen: list[tuple[str, str, str]] = []
+
+            def three_arg_sender(target: str, body: str, display_name: str) -> tuple[bool, str]:
+                seen.append((target, body, display_name))
+                return True, "sent"
+
+            part = q.drain(sender=three_arg_sender, limit=1)
+            self.assertEqual(part["processed"], 1)
+            self.assertEqual(part["succeeded"], 1)
+            self.assertEqual(seen, [("filehelper", "first", "File Transfer")])
+            remaining = q.list_queue()
+            self.assertEqual([x["id"] for x in remaining], [second["id"]])
+
+            # Corrupted queue file moves to failed/ cleanly without aborting drain.
+            (q.queue_dir / "9999999999999999-corrupt.json").write_text("{not-json", encoding="utf-8")
+            rest = q.drain(sender=three_arg_sender)
+            self.assertEqual(rest["processed"], 2)
+            self.assertEqual(rest["succeeded"], 1)
+            self.assertEqual(rest["failed"], 1)
+            self.assertEqual(first["id"] in [p.stem for p in q.archive_dir.glob("*.json")], True)
+            self.assertTrue((q.failed_dir / "9999999999999999-corrupt.json").exists())
+
+    def test_drain_via_wxsend_binary_contract_and_flock_contention(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            q = OutboxQueue(Path(tmp) / "outbox")
+            item = q.enqueue("filehelper", "via script", display_name="File Transfer", draft_only=True)
+
+            fake_bin = Path(tmp) / "fake_wxsend.py"
+            fake_bin.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "req = json.loads(sys.stdin.read())\n"
+                "assert req.get('draft_only') is True\n"
+                "print(json.dumps({'state': 'staged', 'target': req['target'], 'verify_method': 'ax'}))\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(0o755)
+
+            summary = q.drain(bin_path=str(fake_bin))
+            self.assertEqual(summary["succeeded"], 1)
+            self.assertEqual(q.status()["archived"], 1)
+            archived = json.loads((q.archive_dir / f"{item['id']}.json").read_text("utf-8"))
+            self.assertEqual(archived["status"], "staged")
+
+            # Enqueue another item, hold drain.lock externally, verify lock contention.
+            q.enqueue("filehelper", "blocked by lock")
+            held_fd = os.open(q.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(held_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertTrue(q.status()["locked"])
+                with self.assertRaises(OutboxLockError):
+                    q.drain(bin_path=str(fake_bin))
+
+                cli_proc = subprocess.run(
+                    [sys.executable, str(OUTBOX_SCRIPT), "--base-dir", str(q.base_dir), "drain"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(cli_proc.returncode, 8)
+                self.assertEqual(len(q.list_queue()), 1)
+            finally:
+                fcntl.flock(held_fd, fcntl.LOCK_UN)
+                os.close(held_fd)
+
+    def test_outbox_cli_enqueue_list_status_drain(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "cli-outbox"
+            env = os.environ.copy()
+            env["WS_OUTBOX_DIR"] = str(base)
+
+            enq = subprocess.run(
+                [
+                    sys.executable,
+                    str(OUTBOX_SCRIPT),
+                    "enqueue",
+                    "--target",
+                    "filehelper",
+                    "--display-name",
+                    "File Transfer",
+                    "--body",
+                    "cli test",
+                    "--draft-only",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+            enq_data = json.loads(enq.stdout)
+            self.assertEqual(enq_data["target"], "filehelper")
+
+            bad_sym = Path(tmp) / "bad-link.txt"
+            target_file = Path(tmp) / "target.txt"
+            target_file.write_text("ok", encoding="utf-8")
+            bad_sym.symlink_to(target_file)
+            bad_enq = subprocess.run(
+                [
+                    sys.executable,
+                    str(OUTBOX_SCRIPT),
+                    "enqueue",
+                    "--target",
+                    "filehelper",
+                    "--attachment",
+                    str(bad_sym),
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(bad_enq.returncode, 2)
+
+            listed = subprocess.run(
+                [sys.executable, str(OUTBOX_SCRIPT), "list"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+            self.assertEqual(len(json.loads(listed.stdout)), 1)
+
+            status_proc = subprocess.run(
+                [sys.executable, str(OUTBOX_SCRIPT), "status"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+            self.assertEqual(json.loads(status_proc.stdout)["queued"], 1)
+
+
+class TestWxsendCLIValidation(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        _ensure_wxsend_built()
+
+    def test_invalid_env_modes_exit_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = str(Path(tmp) / "gui.lock")
+            base_env = {"WS_GUI_LOCK_PATH": lock_path, "WS_GUI_LOCK_TIMEOUT_SEC": "0.1"}
+
+            for env_key in ("WS_VERIFY_TARGET", "WS_OPEN_MODE", "WS_SUBMIT_MODE"):
+                proc = _run_wxsend(
+                    ["bounds"],
+                    env_overrides={**base_env, env_key: "invalid_value"},
+                )
+                self.assertEqual(proc.returncode, 2, msg=f"{env_key}: {proc.stderr}")
+
+                json_proc = _run_wxsend(
+                    ["json"],
+                    stdin_text=json.dumps({"target": "filehelper", "body": "hi"}),
+                    env_overrides={**base_env, env_key: "invalid_value"},
+                )
+                self.assertEqual(json_proc.returncode, 2, msg=f"{env_key} json: {json_proc.stderr}")
+                parsed = json.loads(json_proc.stdout.strip())
+                self.assertEqual(parsed["state"], "failed")
+                self.assertEqual(parsed["exit_code"], 2)
+
+    def test_empty_and_malformed_json_exit_2(self) -> None:
+        for payload in ("", "not-json", json.dumps({"target": "filehelper", "body": ""})):
+            proc = _run_wxsend(["json"], stdin_text=payload)
+            self.assertEqual(proc.returncode, 2)
+            parsed = json.loads(proc.stdout.strip())
+            self.assertEqual(parsed["state"], "failed")
+            self.assertEqual(parsed["exit_code"], 2)
+
+        bad_mode = _run_wxsend(
+            ["json"],
+            stdin_text=json.dumps({"target": "filehelper", "body": "hi", "mode": "explode"}),
+        )
+        self.assertEqual(bad_mode.returncode, 2)
+        self.assertEqual(json.loads(bad_mode.stdout.strip())["exit_code"], 2)
+
+    def test_attachment_validation_exits_2_before_gui_lock_or_window(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "held.lock"
+            held_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(held_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_env = {
+                    "WS_GUI_LOCK_PATH": str(lock_path),
+                    "WS_GUI_LOCK_TIMEOUT_SEC": "0.1",
+                }
+
+                real_file = Path(tmp) / "good.txt"
+                real_file.write_text("data", encoding="utf-8")
+                empty_file = Path(tmp) / "empty.txt"
+                empty_file.write_bytes(b"")
+                sym_file = Path(tmp) / "sym.txt"
+                sym_file.symlink_to(real_file)
+                dir_path = Path(tmp) / "subdir"
+                dir_path.mkdir()
+                missing_path = Path(tmp) / "missing.txt"
+
+                for bad_path in (missing_path, sym_file, empty_file, dir_path):
+                    cli_proc = _run_wxsend(["send-file", str(bad_path)], env_overrides=lock_env)
+                    self.assertEqual(
+                        cli_proc.returncode,
+                        2,
+                        msg=f"send-file {bad_path}: rc={cli_proc.returncode} err={cli_proc.stderr}",
+                    )
+
+                    json_proc = _run_wxsend(
+                        ["json"],
+                        stdin_text=json.dumps(
+                            {"target": "filehelper", "attachments": [str(bad_path)]}
+                        ),
+                        env_overrides=lock_env,
+                    )
+                    self.assertEqual(json_proc.returncode, 2)
+                    parsed = json.loads(json_proc.stdout.strip())
+                    self.assertEqual(parsed["exit_code"], 2)
+
+                too_many = _run_wxsend(
+                    ["send-file", *([str(real_file)] * 10)],
+                    env_overrides=lock_env,
+                )
+                self.assertEqual(too_many.returncode, 2)
+
+                oversize = Path(tmp) / "oversize.bin"
+                with oversize.open("wb") as fh:
+                    fh.truncate(MAX_ATTACHMENTS_BYTES + 1)
+                oversize_proc = _run_wxsend(
+                    ["send-file", str(oversize)],
+                    env_overrides=lock_env,
+                )
+                self.assertEqual(oversize_proc.returncode, 2)
+
+                # Valid attachment passes validation and hits held GUI lock -> exit 8.
+                valid_blocked = _run_wxsend(
+                    ["json"],
+                    stdin_text=json.dumps(
+                        {
+                            "target": "filehelper",
+                            "attachments": [str(real_file)],
+                            "mode": "stage",
+                        }
+                    ),
+                    env_overrides=lock_env,
+                )
+                self.assertEqual(valid_blocked.returncode, 8)
+                self.assertEqual(json.loads(valid_blocked.stdout.strip())["exit_code"], 8)
+            finally:
+                fcntl.flock(held_fd, fcntl.LOCK_UN)
+                os.close(held_fd)
+
+    def test_missing_subcommand_args_and_invalid_json_types_exit_2(self) -> None:
+        for args in ([], ["unknown"], ["verify"], ["open"], ["send"], ["stage"], ["send-file"]):
+            proc = _run_wxsend(args)
+            self.assertEqual(proc.returncode, 2, msg=f"args={args}")
+
+        for bad_obj in (
+            {"target": "filehelper", "body": "hi", "attachments": "not-a-list"},
+            {"target": "filehelper", "body": "hi", "draft_only": "yes"},
+            {"target": "filehelper", "body": 123},
+        ):
+            proc = _run_wxsend(["json"], stdin_text=json.dumps(bad_obj))
+            self.assertEqual(proc.returncode, 2)
+            self.assertEqual(json.loads(proc.stdout.strip())["exit_code"], 2)
+
+    def test_gui_flock_contention_exits_8_and_disable_bypasses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "nested" / "gui.lock"
+            lock_path.parent.mkdir(parents=True, mode=0o700)
+            held_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(held_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_env = {
+                    "WS_GUI_LOCK_PATH": str(lock_path),
+                    "WS_GUI_LOCK_TIMEOUT_SEC": "0.15",
+                }
+
+                for args in (["open", "File Transfer"], ["send", "hi"], ["stage", "draft"]):
+                    proc = _run_wxsend(args, env_overrides=lock_env)
+                    self.assertEqual(proc.returncode, 8, msg=f"{args}: {proc.stderr}")
+
+                json_proc = _run_wxsend(
+                    ["json"],
+                    stdin_text=json.dumps({"target": "filehelper", "body": "hi"}),
+                    env_overrides=lock_env,
+                )
+                self.assertEqual(json_proc.returncode, 8, msg=json_proc.stderr)
+                parsed = json.loads(json_proc.stdout.strip())
+                self.assertEqual(parsed["state"], "failed")
+                self.assertEqual(parsed["exit_code"], 8)
+                self.assertEqual(parsed["target"], "filehelper")
+
+                # Escape hatch WS_GUI_LOCK_DISABLE=1 skips the flock contention check.
+                # Force high idle threshold so this never activates or sends if WeChat is open.
+                bypass_proc = _run_wxsend(
+                    ["json"],
+                    stdin_text=json.dumps({"target": "filehelper", "body": "hi", "draft_only": True}),
+                    env_overrides={
+                        **lock_env,
+                        "WS_GUI_LOCK_DISABLE": "1",
+                        "WS_MIN_IDLE_SEC": "99999999",
+                    },
+                )
+                self.assertIn(bypass_proc.returncode, (3, 4, 7))
+            finally:
+                fcntl.flock(held_fd, fcntl.LOCK_UN)
+                os.close(held_fd)
+
+    def test_gui_flock_creates_private_dir_and_releases_on_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_dir = Path(tmp) / "private-lock-dir"
+            lock_path = lock_dir / "gui.lock"
+            proc = _run_wxsend(
+                ["stage", "draft"],
+                env_overrides={
+                    "WS_GUI_LOCK_PATH": str(lock_path),
+                    "WS_GUI_LOCK_TIMEOUT_SEC": "0.5",
+                    "WS_MIN_IDLE_SEC": "99999999",
+                },
+            )
+            self.assertIn(proc.returncode, (3, 4, 7))
+            self.assertEqual(stat.S_IMODE(lock_dir.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(lock_path.stat().st_mode), 0o600)
+
+            # Verify lock was released cleanly on exit.
+            check_fd = os.open(lock_path, os.O_RDWR)
+            try:
+                fcntl.flock(check_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(check_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(check_fd)
+
+
+if __name__ == "__main__":
+    unittest.main()
