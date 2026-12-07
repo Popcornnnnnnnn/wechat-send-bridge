@@ -1,5 +1,9 @@
 # wechat-send-bridge
 
+[![CI](https://github.com/Popcornnnnnnnn/wechat-send-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Popcornnnnnnnn/wechat-send-bridge/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform: macOS](https://img.shields.io/badge/platform-macOS-lightgrey)](https://www.apple.com/macos/)
+
 把 AI Agent 的「发消息」动作落到微信上的最小桥接层。**不改微信二进制、不注入、不模拟协议。**
 
 配套只读侧用 [wechat-mcp](https://github.com/Popcornnnnnnnn/wechat-mcp) 读本地历史；本仓库只负责「写出去」这一小段，
