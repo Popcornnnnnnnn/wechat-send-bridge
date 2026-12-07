@@ -889,13 +889,163 @@ class TestBridgeServer(unittest.TestCase):
             clear=False,
         ):
             tr = build_transport()
-            self.assertIsInstance(tr, ILinkTransport)
+            try:
+                self.assertIsInstance(tr, ILinkTransport)
+            finally:
+                tr.client.close()
             app = BridgeApp(start_worker=False)
             try:
                 self.assertEqual(app.send_mode, "stage")
                 self.assertIsInstance(app.sender, ILinkTransport)
             finally:
                 app.shutdown()
+
+    def test_non_loopback_and_dns_rebinding_rejected_on_operator_endpoints(self) -> None:
+        cfg = GuardConfig(allowed_targets=("filehelper",))
+        srv, app, guard, _, _, base = self._start_server(cfg)
+        parsed = urllib.parse.urlparse(base)
+        host, port = parsed.hostname or "127.0.0.1", parsed.port or 80
+        try:
+            # DNS-rebinding Host header blocked even when Origin and Sec-Fetch-Site match Host
+            rebind_host = f"rebind.attacker:{port}"
+            for path in ("/control", "/send", "/approve", "/reject", "/ilink/approve", "/ilink/reject"):
+                conn = http.client.HTTPConnection(host, port, timeout=5)
+                conn.request(
+                    "POST",
+                    path,
+                    body=json.dumps({"paused": True, "sender_id": "u1", "id": "a1", "target": "filehelper", "text": "x"}),
+                    headers={
+                        "Host": rebind_host,
+                        "Origin": f"http://{rebind_host}",
+                        "Sec-Fetch-Site": "same-origin",
+                        "Content-Type": "application/json",
+                    },
+                )
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                self.assertEqual(resp.status, 403, msg=f"expected 403 on POST {path}")
+
+            for gpath in ("/", "/events", "/status", "/approvals", "/ilink/pending"):
+                conn = http.client.HTTPConnection(host, port, timeout=5)
+                conn.request("GET", gpath, headers={"Host": rebind_host})
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                self.assertEqual(resp.status, 403, msg=f"expected 403 on GET {gpath}")
+
+            # Non-loopback client_address rejected on operator GET/POST, while POST /onebot stays usable
+            import io
+
+            handler_cls = srv.RequestHandlerClass
+            for method, path in (
+                ("GET", "/status"),
+                ("GET", "/events"),
+                ("GET", "/approvals"),
+                ("GET", "/ilink/pending"),
+                ("GET", "/"),
+                ("POST", "/control"),
+                ("POST", "/send"),
+                ("POST", "/approve"),
+                ("POST", "/reject"),
+                ("POST", "/ilink/approve"),
+                ("POST", "/ilink/reject"),
+            ):
+                dummy = object.__new__(handler_cls)
+                dummy.server = srv
+                dummy.client_address = ("192.168.1.50", 54321)
+                dummy.path = path
+                dummy.headers = {"Host": f"127.0.0.1:{port}", "Content-Length": "2"}
+                dummy.rfile = io.BytesIO(b"{}")
+                out_buf = io.BytesIO()
+                dummy.wfile = out_buf
+                captured_codes: list[int] = []
+                dummy.send_response = lambda code, message=None: captured_codes.append(code)  # type: ignore[method-assign]
+                dummy.send_header = lambda k, v: None  # type: ignore[method-assign]
+                dummy.end_headers = lambda: None  # type: ignore[method-assign]
+                getattr(dummy, f"do_{method}")()
+                self.assertEqual(captured_codes, [403], msg=f"expected 403 for remote {method} {path}")
+
+            # Remote POST /onebot without browser Origin/Sec-Fetch-Site still works
+            dummy_ob = object.__new__(handler_cls)
+            dummy_ob.server = srv
+            dummy_ob.client_address = ("192.168.1.50", 54321)
+            dummy_ob.path = "/onebot"
+            body_bytes = json.dumps({"post_type": "meta_event"}).encode("utf-8")
+            dummy_ob.headers = {"Host": f"192.168.1.10:{port}", "Content-Length": str(len(body_bytes))}
+            dummy_ob.rfile = io.BytesIO(body_bytes)
+            dummy_ob.wfile = io.BytesIO()
+            ob_codes: list[int] = []
+            dummy_ob.send_response = lambda code, message=None: ob_codes.append(code)  # type: ignore[method-assign]
+            dummy_ob.send_header = lambda k, v: None  # type: ignore[method-assign]
+            dummy_ob.end_headers = lambda: None  # type: ignore[method-assign]
+            dummy_ob.do_POST()
+            self.assertEqual(ob_codes, [200])
+        finally:
+            self._stop_server(srv, app, guard)
+
+    def test_live_send_mode_switch_after_onebot_enqueue_stages_delivery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stage_script = Path(tmp) / "fake_wxsend_live_stage.py"
+            stage_script.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "req = json.load(sys.stdin)\n"
+                "state = 'staged' if req.get('draft_only') else 'sent'\n"
+                "print(json.dumps({'state': state, 'target': req['target'], 'draft_only': bool(req.get('draft_only'))}))\n",
+                encoding="utf-8",
+            )
+            os.chmod(stage_script, stat.S_IRWXU)
+
+            cfg = GuardConfig(
+                allowed_targets=("alice",),
+                min_target_interval=0.0,
+                min_global_interval=0.0,
+                reply_delay_min=0.35,
+                reply_delay_max=0.35,
+                reply_chars_per_sec=1000.0,
+                reply_delay_cap=1.0,
+            )
+            rules = {
+                "rules": [
+                    {
+                        "senders": ["alice"],
+                        "contains": "ping",
+                        "reply": "pong {text}",
+                        "draft_only": False,
+                    }
+                ]
+            }
+            srv, app, guard, _, _, base = self._start_server(
+                cfg, rules=rules, sender_fn=WxSendTransport(str(stage_script)), send_mode="send"
+            )
+            try:
+                # Enqueue while send_mode == 'send'
+                code, _, _ = self._http(
+                    base,
+                    "POST",
+                    "/onebot",
+                    {
+                        "post_type": "message",
+                        "user_id": "alice",
+                        "sender": {"nickname": "Alice"},
+                        "message": [{"type": "text", "data": {"text": "ping"}}],
+                    },
+                )
+                self.assertEqual(code, 200)
+
+                # Switch send_mode to 'stage' during humanized delay window
+                code, st, _ = self._http(base, "POST", "/control", {"send_mode": "stage"})
+                self.assertEqual(code, 200)
+                self.assertEqual(st["send_mode"], "stage")
+
+                self.assertTrue(app.wait_idle(timeout=2.0))
+                _, events, _ = self._http(base, "GET", "/events")
+                staged_events = [e for e in events if e.get("state") == "staged"]
+                self.assertEqual(len(staged_events), 1)
+                self.assertEqual(staged_events[0]["mode"], "stage")
+            finally:
+                self._stop_server(srv, app, guard)
 
 
 if __name__ == "__main__":

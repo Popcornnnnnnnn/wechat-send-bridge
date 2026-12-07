@@ -282,6 +282,11 @@ def _invoke_sender(
 ) -> tuple[bool, str]:
     try:
         sig = inspect.signature(sender)
+    except (ValueError, TypeError):
+        if draft_only:
+            return False, "ERR draft_only is not supported by configured transport"
+        res = sender(target, text, display_name)
+    else:
         params = list(sig.parameters.values())
         accepts_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
         accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
@@ -299,10 +304,6 @@ def _invoke_sender(
             res = sender(target, text, display_name, **kw)
         else:
             res = sender(target, text, **kw)
-    except (ValueError, TypeError):
-        if draft_only:
-            return False, "ERR draft_only is not supported by configured transport"
-        res = sender(target, text, display_name)
 
     if isinstance(res, tuple) and len(res) == 2:
         return bool(res[0]), str(res[1])
@@ -430,6 +431,11 @@ class BridgeApp:
             else:
                 self.sender = build_transport(transport_name)
 
+        if start_ilink_poller and self.ilink_client is None:
+            self.ilink_client = ILinkClient(
+                self.ilink_config, store=self.ilink_store
+            )
+
         self.events: collections.deque[dict[str, Any]] = collections.deque(maxlen=300)
         self._events_lock = threading.Lock()
         self._queue: queue.Queue[Optional[_QueuedReply]] = queue.Queue()
@@ -547,9 +553,11 @@ class BridgeApp:
             self._worker.join(timeout=timeout)
         if self._ilink_thread is not None and self._ilink_thread.is_alive():
             self._ilink_thread.join(timeout=timeout)
-        if self._owns_ilink_store:
+        ilink_alive = self._ilink_thread is not None and self._ilink_thread.is_alive()
+        worker_alive = self._worker is not None and self._worker.is_alive()
+        if self._owns_ilink_store and not ilink_alive:
             self.ilink_store.close()
-        if self._owns_guard:
+        if self._owns_guard and not (ilink_alive or worker_alive):
             self.guard.close()
 
     def _worker_loop(self) -> None:
@@ -616,13 +624,14 @@ class BridgeApp:
             )
             return
 
+        effective_draft = bool(item.draft_only or self._is_stage_mode())
         ok, res = self.send_via_transport(
             item.target,
             item.reply,
             display_name=item.display_name,
-            draft_only=item.draft_only,
+            draft_only=effective_draft,
         )
-        staged = ok and _is_staged_result(res, item.draft_only)
+        staged = ok and _is_staged_result(res, effective_draft)
         self.guard.record_outcome(
             decision.reservation_id, ok=ok, detail=res, staged=staged
         )
@@ -646,7 +655,7 @@ class BridgeApp:
                 item.target,
                 item.reply,
                 f"{item.tag} failed {res}",
-                mode="stage" if item.draft_only else "send",
+                mode="stage" if effective_draft else "send",
                 state="failed",
             )
             self.log(f"{item.tag} reply FAILED -> {item.target} {item.reply!r} => {res}")
@@ -951,15 +960,28 @@ class BridgeApp:
         )
 
     def poll_ilink_once(self, *, timeout: Optional[float] = None) -> list[dict[str, Any]]:
-        if self.ilink_client is None:
+        if self.ilink_client is None or self._stop_event.is_set():
             return []
-        resp = self.ilink_client.get_updates(timeout=timeout)
+        cursor_before = self.ilink_store.get_sync_cursor()
+        resp = self.ilink_client.get_updates(timeout=timeout, commit_cursor=False)
+        if self._stop_event.is_set():
+            return []
         msgs = resp.get("msgs") or []
         results: list[dict[str, Any]] = []
         if isinstance(msgs, list):
             for msg in msgs:
+                if self._stop_event.is_set():
+                    return results
                 if isinstance(msg, dict):
                     results.append(self.handle_ilink_message(msg))
+        new_cursor = resp.get("get_updates_buf")
+        if (
+            not self._stop_event.is_set()
+            and isinstance(new_cursor, str)
+            and new_cursor
+            and new_cursor != cursor_before
+        ):
+            self.ilink_store.set_sync_cursor(new_cursor)
         return results
 
     def _ilink_poll_loop(self) -> None:
@@ -967,6 +989,8 @@ class BridgeApp:
             try:
                 self.poll_ilink_once()
             except Exception as exc:
+                if self._stop_event.is_set():
+                    break
                 self.log(f"ilink poll error: {exc!r}")
                 delay = self.ilink_client.next_backoff_seconds()
                 self._stop_event.wait(max(0.5, delay))
@@ -1332,14 +1356,47 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
-    def _check_csrf(self) -> Optional[str]:
+    def _check_loopback_host(self) -> Optional[str]:
+        raw_host = (self.headers.get("Host") or "").strip()
+        if not raw_host:
+            if getattr(self.server, "server_address", None):
+                srv_host = str(self.server.server_address[0] or "").strip().lower()
+                if srv_host in ("127.0.0.1", "::1"):
+                    return None
+            return "missing Host header on non-loopback listener"
+        if any(ch in raw_host for ch in ("@", "/", "?", "#", " ", "\t")):
+            return f"invalid Host header blocked: {raw_host}"
+        try:
+            parsed = urllib.parse.urlsplit(f"http://{raw_host}")
+            port = parsed.port
+        except ValueError:
+            return f"invalid Host port blocked: {raw_host}"
+        if port is not None and port <= 0:
+            return f"invalid Host port blocked: {raw_host}"
+        hostname = (parsed.hostname or "").lower()
+        if hostname not in ("127.0.0.1", "localhost", "::1"):
+            return f"non-loopback Host blocked: {raw_host}"
+        if hostname == "::1":
+            low = raw_host.lower()
+            if not (low == "[::1]" or low.startswith("[::1]:")):
+                return f"non-bracketed IPv6 Host blocked: {raw_host}"
+        return None
+
+    def _check_csrf(self, *, require_loopback_host: bool = True) -> Optional[str]:
+        if require_loopback_host:
+            host_err = self._check_loopback_host()
+            if host_err is not None:
+                return host_err
         sec_fetch = self.headers.get("Sec-Fetch-Site")
         if sec_fetch is not None:
             if sec_fetch.strip().lower() not in ("same-origin", "none"):
                 return f"cross-origin Sec-Fetch-Site blocked: {sec_fetch.strip()}"
         origin = self.headers.get("Origin")
         if origin is not None:
-            origin_netloc = urllib.parse.urlparse(origin.strip()).netloc.lower()
+            origin_parsed = urllib.parse.urlsplit(origin.strip())
+            if origin_parsed.scheme.lower() not in ("http", "https"):
+                return f"cross-origin Origin blocked: {origin.strip()}"
+            origin_netloc = origin_parsed.netloc.lower()
             host_hdr = (self.headers.get("Host") or "").strip().lower()
             if not host_hdr and getattr(self.server, "server_address", None):
                 srv_host, srv_port = self.server.server_address[:2]
@@ -1378,6 +1435,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
 
+        operator_get_paths = (
+            "/",
+            "/index.html",
+            "/events",
+            "/status",
+            "/approvals",
+            "/ilink/pending",
+        )
+        if path in operator_get_paths:
+            if not self._is_loopback_client():
+                self._json({"status": "forbidden", "reason": "localhost only"}, 403)
+                return
+            host_err = self._check_loopback_host()
+            if host_err is not None:
+                self._json({"status": "forbidden", "reason": host_err}, 403)
+                return
+
         if path == "/events":
             self._json(app.get_events())
             return
@@ -1391,9 +1465,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json(app.guard.list_approvals(status=status_filter))
             return
         if path == "/ilink/pending":
-            if not self._is_loopback_client():
-                self._json({"status": "forbidden", "reason": "localhost only"}, 403)
-                return
             qs = urllib.parse.parse_qs(parsed.query)
             status_param = (qs.get("status") or ["all"])[0].strip().lower()
             if status_param not in ("all", "pending", "approved", "blocked"):
@@ -1415,14 +1486,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         app = self._app()
-        csrf_err = self._check_csrf()
+        path = urllib.parse.urlsplit(self.path).path
+        is_onebot = path in ("/onebot", "/")
+
+        if not is_onebot:
+            if not self._is_loopback_client():
+                self._json({"status": "forbidden", "reason": "localhost only"}, 403)
+                return
+            csrf_err = self._check_csrf(require_loopback_host=True)
+        else:
+            has_browser_hdrs = (
+                self.headers.get("Origin") is not None
+                or self.headers.get("Sec-Fetch-Site") is not None
+            )
+            csrf_err = self._check_csrf(require_loopback_host=has_browser_hdrs)
+
         if csrf_err is not None:
             self._json({"status": "forbidden", "reason": csrf_err}, 403)
-            return
-
-        path = urllib.parse.urlsplit(self.path).path
-        if path in ("/ilink/approve", "/ilink/reject") and not self._is_loopback_client():
-            self._json({"status": "forbidden", "reason": "localhost only"}, 403)
             return
 
         err_code, req = self._read_json_body()

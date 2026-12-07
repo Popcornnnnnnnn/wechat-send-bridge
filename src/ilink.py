@@ -97,47 +97,48 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
 
 
-def validate_base_url(url: str) -> str:
+def _validate_http_url(url: str, *, label: str, loopback_only: bool) -> str:
     raw = str(url or "").strip()
     if not raw:
-        raise ValueError("base_url must be non-empty")
+        raise ValueError(f"{label} must be non-empty")
     parsed = urllib.parse.urlsplit(raw)
-    if parsed.scheme.lower() not in ("http", "https"):
-        raise ValueError(f"base_url must use http/https, got {parsed.scheme!r}")
-    if not parsed.hostname:
-        raise ValueError(f"base_url missing host: {raw!r}")
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"{label} must use http/https, got {parsed.scheme!r}")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
-        raise ValueError("base_url must not contain userinfo")
+        raise ValueError(f"{label} must not contain userinfo")
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"{label} must not contain query or fragment")
+
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ValueError(f"{label} missing host: {raw!r}")
+    if host == "::1" and not parsed.netloc.lower().startswith("[::1]"):
+        raise ValueError(f"{label} IPv6 loopback host must be bracketed as [::1]")
+    port = parsed.port
+    if port is not None and port <= 0:
+        raise ValueError(f"invalid port in {label}: {port}")
+
+    if loopback_only and host not in _LOOPBACK_HOSTS:
+        raise ValueError(
+            f"{label} host {host!r} rejected: only loopback hosts "
+            "127.0.0.1, localhost, [::1] are allowed"
+        )
+    if not loopback_only and scheme == "http" and host not in _LOOPBACK_HOSTS:
+        raise ValueError(
+            f"{label} requires https for non-loopback host {host!r}"
+        )
     return raw.rstrip("/")
+
+
+def validate_base_url(url: str) -> str:
+    """Validate iLink base URL: https for remote hosts; http permitted only for loopback."""
+    return _validate_http_url(url, label="base_url", loopback_only=False)
 
 
 def validate_loopback_url(url: str) -> str:
     """Strictly allow only loopback hosts (127.0.0.1, localhost, [::1]) to prevent SSRF."""
-    raw = str(url or "").strip()
-    if not raw:
-        raise ValueError("mcp_api_url must be non-empty")
-    parsed = urllib.parse.urlsplit(raw)
-    if parsed.scheme.lower() not in ("http", "https"):
-        raise ValueError(
-            f"ILINK_MCP_API_URL must use http/https, got {parsed.scheme!r}"
-        )
-    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
-        raise ValueError("ILINK_MCP_API_URL must not contain userinfo")
-    if parsed.query or parsed.fragment:
-        raise ValueError("ILINK_MCP_API_URL must not contain query or fragment")
-
-    host = (parsed.hostname or "").lower()
-    if host not in _LOOPBACK_HOSTS:
-        raise ValueError(
-            f"ILINK_MCP_API_URL host {host!r} rejected: only loopback hosts "
-            "127.0.0.1, localhost, [::1] are allowed"
-        )
-    if host == "::1" and not parsed.netloc.lower().startswith("[::1]"):
-        raise ValueError("IPv6 loopback host must be bracketed as [::1]")
-    port = parsed.port
-    if port is not None and port <= 0:
-        raise ValueError(f"invalid port in ILINK_MCP_API_URL: {port}")
-    return raw.rstrip("/")
+    return _validate_http_url(url, label="ILINK_MCP_API_URL", loopback_only=True)
 
 
 def redact_secrets(text: str, *, extra_secrets: tuple[str, ...] = ()) -> str:
@@ -318,6 +319,7 @@ class ILinkStore:
     ) -> None:
         self._clock = clock
         self._lock = threading.RLock()
+        self._closed = False
         clean = str(db_path).strip() if db_path is not None else ""
         self._is_memory = not clean or clean == ":memory:"
         if self._is_memory:
@@ -402,6 +404,8 @@ class ILinkStore:
     @contextmanager
     def _tx(self) -> Iterator[None]:
         with self._lock:
+            if self._closed:
+                raise ILinkError("iLink store is closed")
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 yield
@@ -417,16 +421,20 @@ class ILinkStore:
 
     def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            if not self._closed:
+                self._closed = True
+                self._conn.close()
 
-    def get_cursor(self) -> str:
+    def get_sync_cursor(self) -> str:
         with self._lock:
+            if self._closed:
+                return ""
             row = self._conn.execute(
                 "SELECT value FROM ilink_kv WHERE key = 'get_updates_buf'"
             ).fetchone()
             return str(row[0]) if row and row[0] is not None else ""
 
-    def set_cursor(self, cursor: str) -> None:
+    def set_sync_cursor(self, cursor: str) -> None:
         with self._tx():
             now = float(self._clock())
             self._conn.execute(
@@ -437,6 +445,12 @@ class ILinkStore:
                 """,
                 (str(cursor), now),
             )
+
+    def get_cursor(self) -> str:
+        return self.get_sync_cursor()
+
+    def set_cursor(self, cursor: str) -> None:
+        self.set_sync_cursor(cursor)
 
     def get_context_token(self, peer_id: str) -> Optional[str]:
         clean = str(peer_id or "").strip()
@@ -662,6 +676,7 @@ class ILinkClient:
         self._typing_tickets: dict[str, tuple[str, float]] = {}
 
         self._token_lock = threading.RLock()
+        self._poll_lock = threading.Lock()
         self._bot_token: str = ""
         self._ilink_bot_id: str = ""
         self._ilink_user_id: str = ""
@@ -669,7 +684,12 @@ class ILinkClient:
         self._active_qrcode: str = ""
         self.consecutive_poll_errors: int = 0
 
-        self.load_token()
+        try:
+            self.load_token()
+        except BaseException:
+            if self._owns_store:
+                self.store.close()
+            raise
 
     def close(self) -> None:
         if self._owns_store:
@@ -724,10 +744,9 @@ class ILinkClient:
             self._ilink_user_id = str(data.get("ilink_user_id") or "").strip()
             raw_base = str(data.get("baseurl") or "").strip()
             if raw_base:
-                try:
-                    self._token_baseurl = validate_base_url(raw_base)
-                except ValueError:
-                    self._token_baseurl = ""
+                self._token_baseurl = validate_base_url(raw_base)
+            else:
+                self._token_baseurl = ""
         return data
 
     def save_token(
@@ -791,11 +810,10 @@ class ILinkClient:
             tok = self._context_tokens.get(clean)
             if tok:
                 return tok
-        tok = self.store.get_context_token(clean)
-        if tok:
-            with self._ctx_lock:
+            tok = self.store.get_context_token(clean)
+            if tok:
                 self._context_tokens[clean] = tok
-        return tok
+            return tok
 
     def set_context_token(self, peer_id: str, context_token: str) -> None:
         clean_peer = str(peer_id or "").strip()
@@ -804,7 +822,7 @@ class ILinkClient:
             return
         with self._ctx_lock:
             self._context_tokens[clean_peer] = clean_tok
-        self.store.set_context_token(clean_peer, clean_tok)
+            self.store.set_context_token(clean_peer, clean_tok)
 
     def _build_headers(self, *, auth: bool = True) -> dict[str, str]:
         headers = {
@@ -835,32 +853,29 @@ class ILinkClient:
         if extra_headers:
             headers.update(extra_headers)
         req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        opener = urllib.request.build_opener(_NoRedirectHandler())
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
             try:
                 err_body = exc.read().decode("utf-8", errors="replace")
             finally:
                 exc.close()
+            safe_err = redact_secrets(err_body, extra_secrets=self._secrets_tuple())
             if exc.code in (401, 403):
-                raise ILinkAuthError(
-                    f"iLink HTTP {exc.code}: {redact_secrets(err_body, extra_secrets=self._secrets_tuple())}"
-                ) from exc
+                raise ILinkAuthError(f"iLink HTTP {exc.code}: {safe_err}") from exc
             if exc.code in _TRANSIENT_HTTP_CODES:
-                raise ILinkNetworkError(
-                    f"iLink transient HTTP {exc.code}: {redact_secrets(err_body, extra_secrets=self._secrets_tuple())}"
-                ) from exc
-            raise ILinkError(
-                f"iLink HTTP {exc.code}: {redact_secrets(err_body, extra_secrets=self._secrets_tuple())}"
-            ) from exc
+                raise ILinkNetworkError(f"iLink transient HTTP {exc.code}: {safe_err}") from exc
+            raise ILinkError(f"iLink HTTP {exc.code}: {safe_err}") from exc
         except (
             urllib.error.URLError,
             TimeoutError,
             OSError,
             http.client.HTTPException,
         ) as exc:
-            raise ILinkNetworkError(f"iLink network error: {exc!r}") from exc
+            safe_exc = redact_secrets(repr(exc), extra_secrets=self._secrets_tuple())
+            raise ILinkNetworkError(f"iLink network error: {safe_exc}") from exc
 
         try:
             parsed = json.loads(raw) if raw.strip() else {}
@@ -878,7 +893,8 @@ class ILinkClient:
         resp = self._request_json("GET", path, auth=False, timeout=timeout)
         qrcode = str(resp.get("qrcode") or "").strip()
         if not qrcode:
-            raise ILinkError(f"get_bot_qrcode missing 'qrcode': {resp!r}")
+            safe_resp = redact_secrets(repr(resp), extra_secrets=self._secrets_tuple())
+            raise ILinkError(f"get_bot_qrcode missing 'qrcode': {safe_resp}")
         self._active_qrcode = qrcode
         return resp
 
@@ -926,7 +942,12 @@ class ILinkClient:
             if max_backoff is None
             else max(0.0, float(max_backoff))
         )
-        exp = self.consecutive_poll_errors if attempt is None else max(0, int(attempt))
+        if attempt is None:
+            with self._poll_lock:
+                errs = self.consecutive_poll_errors
+            exp = min(max(0, errs - 1), 10)
+        else:
+            exp = min(max(0, int(attempt)), 10)
         return min(cap, base * (2**exp))
 
     def get_updates(
@@ -937,9 +958,10 @@ class ILinkClient:
         max_retries: Optional[int] = None,
         base_backoff: Optional[float] = None,
         max_backoff: Optional[float] = None,
+        commit_cursor: bool = True,
     ) -> dict[str, Any]:
         effective_cursor = (
-            str(cursor) if cursor is not None else self.store.get_cursor()
+            str(cursor) if cursor is not None else self.store.get_sync_cursor()
         )
         poll_timeout = (
             self.config.poll_timeout_seconds
@@ -970,7 +992,8 @@ class ILinkClient:
                 raise
             except ILinkNetworkError as exc:
                 last_err = exc
-                self.consecutive_poll_errors += 1
+                with self._poll_lock:
+                    self.consecutive_poll_errors += 1
                 if attempt >= retries:
                     raise
                 delay = self.next_backoff_seconds(
@@ -985,13 +1008,16 @@ class ILinkClient:
             errcode = resp.get("errcode")
             ret = resp.get("ret")
             if errcode == -14 or ret == -14:
-                raise ILinkAuthError(f"iLink session expired: {resp!r}")
+                safe_resp = redact_secrets(repr(resp), extra_secrets=self._secrets_tuple())
+                raise ILinkAuthError(f"iLink session expired: {safe_resp}")
             if (isinstance(ret, int) and ret != 0) or (
                 isinstance(errcode, int) and errcode != 0
             ):
-                raise ILinkError(f"iLink getupdates error: {resp!r}")
+                safe_resp = redact_secrets(repr(resp), extra_secrets=self._secrets_tuple())
+                raise ILinkError(f"iLink getupdates error: {safe_resp}")
 
-            self.consecutive_poll_errors = 0
+            with self._poll_lock:
+                self.consecutive_poll_errors = 0
             msgs = resp.get("msgs")
             if isinstance(msgs, list):
                 for m in msgs:
@@ -1003,8 +1029,13 @@ class ILinkClient:
                         self.set_context_token(peer, ctx)
 
             new_cursor = resp.get("get_updates_buf")
-            if isinstance(new_cursor, str) and new_cursor and new_cursor != effective_cursor:
-                self.store.set_cursor(new_cursor)
+            if (
+                commit_cursor
+                and isinstance(new_cursor, str)
+                and new_cursor
+                and new_cursor != effective_cursor
+            ):
+                self.store.set_sync_cursor(new_cursor)
 
             return resp
 
@@ -1070,7 +1101,8 @@ class ILinkClient:
         )
         ret = resp.get("ret")
         if isinstance(ret, int) and ret != 0:
-            raise ILinkError(f"iLink sendtyping error: {resp!r}")
+            safe_resp = redact_secrets(repr(resp), extra_secrets=self._secrets_tuple())
+            raise ILinkError(f"iLink sendtyping error: {safe_resp}")
         return resp
 
     def send_text(
@@ -1121,7 +1153,8 @@ class ILinkClient:
         if (isinstance(ret, int) and ret != 0) or (
             isinstance(errcode, int) and errcode != 0
         ):
-            raise ILinkError(f"iLink sendmessage error: {resp!r}")
+            safe_resp = redact_secrets(repr(resp), extra_secrets=self._secrets_tuple())
+            raise ILinkError(f"iLink sendmessage error: {safe_resp}")
         return resp
 
 
@@ -1154,7 +1187,8 @@ class ILinkTransport:
             resp = self.client.send_text(target, text)
             return True, json.dumps({"state": "sent", "ilink": resp})
         except Exception as exc:
-            return False, f"ERR {exc}"
+            safe_exc = redact_secrets(str(exc), extra_secrets=self.client._secrets_tuple())
+            return False, f"ERR {safe_exc}"
 
 
 def _mcp_get_json(
@@ -1189,9 +1223,11 @@ def _mcp_get_json(
             exc.close()
 
 
-def _format_stats_reply(data: Any) -> str:
+def _format_stats_reply(
+    data: Any, *, extra_secrets: tuple[str, ...] = ()
+) -> str:
     if not isinstance(data, dict):
-        return f"Stats: {data}"
+        return f"Stats: {redact_secrets(str(data), extra_secrets=extra_secrets)}"
     return (
         "Stats: "
         f"chats={data.get('chats', 0)}, "
@@ -1201,35 +1237,53 @@ def _format_stats_reply(data: Any) -> str:
     )
 
 
-def _format_search_reply(query: str, data: Any) -> str:
+def _format_search_reply(
+    query: str, data: Any, *, extra_secrets: tuple[str, ...] = ()
+) -> str:
+    safe_query = sanitize_preview(query, max_len=60, extra_secrets=extra_secrets)
     items = data.get("results", []) if isinstance(data, dict) else data
     if not isinstance(items, list) or not items:
-        return f'Search "{query}": no matches found.'
-    lines = [f'Search "{query}" ({len(items)} shown):']
+        return f'Search "{safe_query}": no matches found.'
+    lines = [f'Search "{safe_query}" ({len(items)} shown):']
     for item in items[:5]:
         if not isinstance(item, dict):
             continue
         ts = str(item.get("time") or item.get("create_time") or "").strip()
-        sender = str(item.get("sender") or item.get("sender_wxid") or "unknown").strip()
-        content = sanitize_preview(str(item.get("content") or item.get("text") or ""), max_len=140)
+        sender = sanitize_preview(
+            str(item.get("sender") or item.get("sender_wxid") or "unknown"),
+            max_len=40,
+            extra_secrets=extra_secrets,
+        )
+        content = sanitize_preview(
+            str(item.get("content") or item.get("text") or ""),
+            max_len=140,
+            extra_secrets=extra_secrets,
+        )
         prefix = f"[{ts}] " if ts else ""
         lines.append(f"- {prefix}{sender}: {content}")
     return "\n".join(lines)
 
 
-def _format_dossier_reply(name: str, data: Any) -> str:
+def _format_dossier_reply(
+    name: str, data: Any, *, extra_secrets: tuple[str, ...] = ()
+) -> str:
+    safe_name = sanitize_preview(name, max_len=60, extra_secrets=extra_secrets)
     if not isinstance(data, dict):
-        return f'Dossier "{name}": unexpected response.'
+        return f'Dossier "{safe_name}": unexpected response.'
     if not data.get("found"):
-        return f'Dossier "{name}": no matching contact found.'
+        return f'Dossier "{safe_name}": no matching contact found.'
     contact = data.get("contact") if isinstance(data.get("contact"), dict) else {}
     rel = data.get("relationship") if isinstance(data.get("relationship"), dict) else {}
-    display = (
-        contact.get("remark")
-        or contact.get("nickname")
-        or contact.get("display_name")
-        or contact.get("wxid")
-        or name
+    display = sanitize_preview(
+        str(
+            contact.get("remark")
+            or contact.get("nickname")
+            or contact.get("display_name")
+            or contact.get("wxid")
+            or safe_name
+        ),
+        max_len=60,
+        extra_secrets=extra_secrets,
     )
     lines = [
         f"Dossier: {display} ({contact.get('wxid', '')})",
@@ -1242,8 +1296,17 @@ def _format_dossier_reply(name: str, data: Any) -> str:
         lines.append("Recent DMs:")
         for msg in dms[-3:]:
             if isinstance(msg, dict):
-                snippet = sanitize_preview(str(msg.get("content") or ""), max_len=100)
-                lines.append(f"- {msg.get('time', '')} {msg.get('sender', '')}: {snippet}")
+                sender = sanitize_preview(
+                    str(msg.get("sender") or ""),
+                    max_len=40,
+                    extra_secrets=extra_secrets,
+                )
+                snippet = sanitize_preview(
+                    str(msg.get("content") or ""),
+                    max_len=100,
+                    extra_secrets=extra_secrets,
+                )
+                lines.append(f"- {msg.get('time', '')} {sender}: {snippet}")
     recalls = data.get("recalls")
     if isinstance(recalls, list) and recalls:
         lines.append(f"Recalls: {len(recalls)} recorded")
@@ -1255,7 +1318,9 @@ def _format_dossier_reply(name: str, data: Any) -> str:
     return "\n".join(lines)
 
 
-def _format_recalls_reply(data: Any) -> str:
+def _format_recalls_reply(
+    data: Any, *, extra_secrets: tuple[str, ...] = ()
+) -> str:
     items = data.get("recalls", []) if isinstance(data, dict) else data
     if not isinstance(items, list) or not items:
         return "Recalls: none recorded."
@@ -1264,10 +1329,15 @@ def _format_recalls_reply(data: Any) -> str:
         if not isinstance(item, dict):
             continue
         ts = str(item.get("time") or item.get("recalled_at") or "").strip()
-        sender = str(item.get("sender") or item.get("sender_wxid") or "unknown").strip()
+        sender = sanitize_preview(
+            str(item.get("sender") or item.get("sender_wxid") or "unknown"),
+            max_len=40,
+            extra_secrets=extra_secrets,
+        )
         body = sanitize_preview(
             str(item.get("content") or item.get("body") or item.get("text") or ""),
             max_len=140,
+            extra_secrets=extra_secrets,
         )
         prefix = f"[{ts}] " if ts else ""
         lines.append(f"- {prefix}{sender}: {body}")
@@ -1329,7 +1399,7 @@ def handle_owner_command(
             if code != 200:
                 reply_text = f"MCP /api/stats failed: HTTP {code}"
             else:
-                reply_text = _format_stats_reply(payload)
+                reply_text = _format_stats_reply(payload, extra_secrets=secrets_to_strip)
         elif cmd == "/search":
             if not arg:
                 reply_text = "Usage: /search <query>"
@@ -1339,7 +1409,9 @@ def handle_owner_command(
                 if code != 200:
                     reply_text = f"MCP /api/search failed: HTTP {code}"
                 else:
-                    reply_text = _format_search_reply(arg, payload)
+                    reply_text = _format_search_reply(
+                        arg, payload, extra_secrets=secrets_to_strip
+                    )
         elif cmd == "/dossier":
             if not arg:
                 reply_text = "Usage: /dossier <name>"
@@ -1351,7 +1423,9 @@ def handle_owner_command(
                 if code != 200:
                     reply_text = f"MCP /api/dossier failed: HTTP {code}"
                 else:
-                    reply_text = _format_dossier_reply(arg, payload)
+                    reply_text = _format_dossier_reply(
+                        arg, payload, extra_secrets=secrets_to_strip
+                    )
         else:  # /recalls
             qs = "?limit=10"
             if arg:
@@ -1362,9 +1436,11 @@ def handle_owner_command(
             elif code != 200:
                 reply_text = f"MCP /api/recalls failed: HTTP {code}"
             else:
-                reply_text = _format_recalls_reply(payload)
+                reply_text = _format_recalls_reply(
+                    payload, extra_secrets=secrets_to_strip
+                )
     except Exception as exc:
-        reply_text = f"MCP query error: {exc}"
+        reply_text = f"MCP query error: {redact_secrets(repr(exc), extra_secrets=secrets_to_strip)}"
 
     redacted = redact_secrets(reply_text, extra_secrets=secrets_to_strip)
     safe_reply = _ensure_safe_plain_reply(redacted)
@@ -1409,7 +1485,8 @@ def handle_owner_command(
             )
             ok, detail = True, json.dumps({"state": "sent", "ilink": resp})
         except Exception as exc:
-            ok, detail = False, f"ERR {exc}"
+            safe_exc = redact_secrets(str(exc), extra_secrets=secrets_to_strip)
+            ok, detail = False, f"ERR {safe_exc}"
     else:
         ok, detail = False, "ERR no transport or iLink client configured"
 

@@ -19,12 +19,14 @@ from guard import GuardConfig, SendGuard
 from ilink import (
     ILinkClient,
     ILinkConfig,
+    ILinkError,
     ILinkNetworkError,
     ILinkStore,
     ILinkTransport,
     _mcp_get_json,
     handle_owner_command,
     redact_secrets,
+    validate_base_url,
     validate_loopback_url,
 )
 
@@ -52,6 +54,7 @@ class _MockILinkServer:
         self.updates_batches: list[dict] = []
         self.getupdates_requests: list[dict] = []
         self.getupdates_failures_remaining = 0
+        self.redirect_next_post_to: str = ""
         self.sent_messages: list[dict] = []
         self.typing_calls: list[dict] = []
         self.getconfig_calls: list[dict] = []
@@ -104,6 +107,14 @@ class _MockILinkServer:
             def do_POST(self) -> None:
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(n)) if n > 0 else {}
+                with parent.lock:
+                    redir = parent.redirect_next_post_to
+                    parent.redirect_next_post_to = ""
+                if redir:
+                    self.send_response(302)
+                    self.send_header("Location", redir)
+                    self.end_headers()
+                    return
                 auth = self.headers.get("Authorization") or ""
                 if auth != f"Bearer {parent.issued_token}":
                     self._send_json(401, {"ret": -1, "errmsg": "unauthorized"})
@@ -699,6 +710,198 @@ class TestILink(unittest.TestCase):
                 guard.close()
         finally:
             mock_mcp.close()
+
+    def test_base_url_validation_and_redirect_blocking(self) -> None:
+        # Allowed: remote https and loopback http/https
+        for ok_url in (
+            "https://ilinkai.weixin.qq.com",
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ):
+            self.assertTrue(validate_base_url(ok_url).startswith("http"))
+
+        # Rejected: remote http, userinfo, query, fragment
+        for bad_url in (
+            "http://ilinkai.weixin.qq.com",
+            "https://user:pass@ilinkai.weixin.qq.com",
+            "https://ilinkai.weixin.qq.com?q=1",
+            "https://ilinkai.weixin.qq.com#frag",
+            "file:///tmp/x",
+        ):
+            with self.assertRaises(ValueError, msg=f"expected rejection for {bad_url!r}"):
+                validate_base_url(bad_url)
+            with self.assertRaises(ValueError):
+                ILinkConfig.from_env({"ILINK_BASE_URL": bad_url})
+
+        # Token file baseurl & poll_qr_status baseurl validation
+        with tempfile.TemporaryDirectory() as tmp:
+            tok_file = Path(tmp) / "tok.json"
+            tok_file.write_text(
+                json.dumps(
+                    {
+                        "bot_token": "tok_abc123",
+                        "baseurl": "http://remote.attacker.invalid",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                ILinkClient(ILinkConfig(token_file=str(tok_file)))
+
+        # poll_qr_status rejects invalid baseurl from server
+        mock_ilink = _MockILinkServer()
+        target_leaks: list[str] = []
+
+        class SinkHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                target_leaks.append(self.headers.get("Authorization") or "")
+                self.send_response(200)
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                target_leaks.append(self.headers.get("Authorization") or "")
+                self.send_response(200)
+                self.end_headers()
+
+        sink_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SinkHandler)
+        threading.Thread(target=sink_srv.serve_forever, daemon=True).start()
+        sink_host, sink_port = sink_srv.server_address
+        try:
+            cfg = ILinkConfig(base_url=mock_ilink.base_url)
+            client = ILinkClient(cfg)
+            try:
+                client.save_token(mock_ilink.issued_token)
+                with self.assertRaises(ValueError):
+                    client.save_token("tok_2", baseurl="http://remote.attacker.invalid")
+
+                # poll_qr_status rejects invalid baseurl from server
+                mock_ilink.qr_statuses = ["confirmed"]
+                mock_ilink.qr_polls = 0
+                orig_do_get = mock_ilink._srv.RequestHandlerClass.do_GET
+
+                def _bad_qr_get(handler_self) -> None:
+                    parsed = urllib.parse.urlsplit(handler_self.path)
+                    if parsed.path == "/ilink/bot/get_qrcode_status":
+                        handler_self._send_json(
+                            200,
+                            {
+                                "status": "confirmed",
+                                "bot_token": mock_ilink.issued_token,
+                                "baseurl": "http://remote.attacker.invalid",
+                            },
+                        )
+                        return
+                    orig_do_get(handler_self)
+
+                mock_ilink._srv.RequestHandlerClass.do_GET = _bad_qr_get  # type: ignore[method-assign]
+                try:
+                    with self.assertRaises(ValueError):
+                        client.poll_qr_status(qrcode="qr-bad-base")
+                finally:
+                    mock_ilink._srv.RequestHandlerClass.do_GET = orig_do_get  # type: ignore[method-assign]
+
+                # 302 redirect in _request_json must be blocked and never leak Authorization
+                mock_ilink.redirect_next_post_to = f"http://{sink_host}:{sink_port}/leak"
+                with self.assertRaises(ILinkError) as ctx:
+                    client.send_text("owner1@im.wechat", "hello")
+                self.assertIn("302", str(ctx.exception))
+                self.assertEqual(target_leaks, [])
+            finally:
+                client.close()
+        finally:
+            sink_srv.shutdown()
+            sink_srv.server_close()
+            mock_ilink.close()
+
+    def test_backoff_overflow_guard_and_post_batch_cursor(self) -> None:
+        mock_ilink = _MockILinkServer()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                db_path = Path(tmp) / "poll.sqlite"
+                cfg = ILinkConfig(
+                    base_url=mock_ilink.base_url,
+                    state_db_path=str(db_path),
+                    backoff_base_seconds=0.5,
+                    backoff_max_seconds=30.0,
+                )
+                client = ILinkClient(cfg)
+                client.save_token(mock_ilink.issued_token)
+
+                # Extended outage must never raise OverflowError
+                client.consecutive_poll_errors = 5000
+                self.assertEqual(client.next_backoff_seconds(), 30.0)
+                self.assertEqual(client.next_backoff_seconds(attempt=5000), 30.0)
+
+                # Post-batch cursor commit: if handle_ilink_message fails mid-batch, cursor does NOT advance
+                guard = SendGuard(GuardConfig(state_file=str(db_path)))
+                app = BridgeApp(
+                    guard=guard,
+                    ilink_config=cfg,
+                    ilink_client=client,
+                    start_worker=False,
+                    log_fn=lambda _m: None,
+                )
+                try:
+                    mock_ilink.updates_batches.append(
+                        {
+                            "ret": 0,
+                            "get_updates_buf": "cur-should-not-commit",
+                            "msgs": [
+                                {
+                                    "from_user_id": "u1@im.wechat",
+                                    "message_type": 1,
+                                    "item_list": [{"type": 1, "text_item": {"text": "hi"}}],
+                                }
+                            ],
+                        }
+                    )
+                    orig_handler = app.handle_ilink_message
+                    app.handle_ilink_message = lambda _m: (_ for _ in ()).throw(RuntimeError("boom"))  # type: ignore[method-assign]
+                    with self.assertRaises(RuntimeError):
+                        app.poll_ilink_once()
+                    self.assertEqual(app.ilink_store.get_sync_cursor(), "")
+
+                    # When processing succeeds, cursor commits after the batch
+                    app.handle_ilink_message = orig_handler  # type: ignore[method-assign]
+                    mock_ilink.updates_batches.append(
+                        {
+                            "ret": 0,
+                            "get_updates_buf": "cur-committed-1",
+                            "msgs": [
+                                {
+                                    "from_user_id": "u1@im.wechat",
+                                    "message_type": 1,
+                                    "item_list": [{"type": 1, "text_item": {"text": "hi"}}],
+                                }
+                            ],
+                        }
+                    )
+                    res = app.poll_ilink_once()
+                    self.assertEqual(len(res), 1)
+                    self.assertEqual(app.ilink_store.get_sync_cursor(), "cur-committed-1")
+                finally:
+                    app.shutdown()
+                    client.close()
+                    guard.close()
+
+                # Verify start_ilink_poller=True initializes ilink_client even with non-ilink transport
+                app_poll = BridgeApp(
+                    ilink_config=cfg,
+                    start_ilink_poller=True,
+                    start_worker=False,
+                    log_fn=lambda _m: None,
+                )
+                try:
+                    self.assertIsNotNone(app_poll.ilink_client)
+                    self.assertIsNotNone(app_poll._ilink_thread)
+                finally:
+                    app_poll.shutdown()
+        finally:
+            mock_ilink.close()
 
 
 if __name__ == "__main__":
