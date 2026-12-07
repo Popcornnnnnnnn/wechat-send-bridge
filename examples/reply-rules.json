@@ -1,0 +1,26 @@
+{
+  "rules": [
+    {
+      "name": "smoke-selfchat",
+      "session": "filehelper",
+      "target_name": "File Transfer",
+      "match": "any",
+      "pattern": "",
+      "body": "auto-reply smoke: {body}",
+      "enabled": false,
+      "priority": 100
+    },
+    {
+      "name": "contact-template",
+      "session": "REPLACE_WITH_WXID_OR_CHATROOM_ID",
+      "target_name": "REPLACE_WITH_EXACT_UI_DISPLAY_NAME",
+      "match": "contains",
+      "pattern": "hello",
+      "body": "Hi {sender}, I'll get back to you shortly.",
+      "reply_quote": false,
+      "allow_group": false,
+      "enabled": false,
+      "priority": 10
+    }
+  ]
+}

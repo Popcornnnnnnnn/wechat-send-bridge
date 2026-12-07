@@ -1,0 +1,12 @@
+{
+  "_readme": "Reply rules. rules[] match specific senders/contents; default_reply (if non-empty) replies to any other private message. {text} is replaced with the incoming text. Groups are ignored unless allow_groups is true. The bridge never replies to itself and rate-limits per sender.",
+  "allow_groups": false,
+  "default_reply": "",
+  "_example_rule": {
+    "senders": ["wxid_example", "Some Contact"],
+    "contains": "",
+    "reply": "Hi, I'm away right now — I'll get back to you soon.",
+    "target": ""
+  },
+  "rules": []
+}

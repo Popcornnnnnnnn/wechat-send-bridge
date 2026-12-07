@@ -1,0 +1,31 @@
+# Build output
+wxsend
+*.dylib
+*.dSYM/
+*.o
+*.a
+
+# Never commit signed app copies, provisioning profiles or certs
+*.app/
+*.mobileprovision
+*.provisionprofile
+*.p12
+*.pem
+*.key
+
+# Never commit vendored WeChat binaries / RE dumps
+version_bin/
+*.bin
+copy/
+backups/
+
+# Local environment
+.env
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Local rules with real wxids / contact names
+autoreply-rules.local.json
+reply-rules.local.json
