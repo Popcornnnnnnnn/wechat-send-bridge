@@ -13,7 +13,7 @@
 
 | 组件 | 作用 | 是否碰微信进程 |
 | --- | --- | --- |
-| `wxsend` | macOS 原生小程序，用 CGEvent + Accessibility 驱动**官方**微信 UI：AX 侧边栏/搜索选会话 → OCR/AX 校验标题 → 粘贴文本或隔离目录发文件/暂存草稿 → `flock` 串行锁 | 只发合成键鼠与读 AX，不注入 |
+| `wxsend` | macOS 原生小程序，用 CGEvent + Accessibility 驱动**官方**微信 UI：Header 预检 / AX 侧边栏 / Vision OCR 侧边栏直点 / 搜索选会话 → OCR/AX 校验标题 → 粘贴文本或隔离目录发文件/暂存草稿 → `flock` 串行锁 | 只发合成键鼠与读 AX，不注入 |
 | `outbox` (`src/outbox.py`) | 零外部依赖的本地 JSON 出站队列（`queue/`、`archive/`、`failed/`，`0700`/`0600` 权限与单消费者 `flock`），支持草稿暂存与附件校验 | 不碰，按序调用 `wxsend json` |
 | `guard` (`src/guard.py`) | 零外部依赖（Python 3.9+ stdlib + SQLite）的出站安全闸门：白名单、频控配额、去重/防群发、静默时段、熔断器、人工审批队列 | 不碰 |
 | `bridge` (`src/bridge.py`) | 本地 HTTP 桥 + 拟人延迟工作线程 + 实时看板，支持 `onebot`、`wxsend`、`ilink` 及 `stage` 草稿模式 | 不碰，只调发送接口 |
@@ -155,7 +155,7 @@ else:
 
 ### `wxsend` 运行参数
 
-详见 [docs/TRANSPORT.md](docs/TRANSPORT.md)（含 `WS_VERIFY_TARGET`、`WS_OPEN_MODE`、`WS_SUBMIT_MODE`、`WS_DRAFT_ONLY`、`WS_GUI_LOCK_*`、`WS_ATTACH_*`、`WS_TITLEBAR_*`、`WS_MIN_IDLE_SEC`、`WS_JITTER_PCT`、`WS_HEADER_*` 及退出码 `2..8`）。
+详见 [docs/TRANSPORT.md](docs/TRANSPORT.md)（含 `WS_VERIFY_TARGET`、`WS_OPEN_MODE`、`WS_SUBMIT_MODE`、`WS_DRAFT_ONLY`、`WS_GUI_LOCK_*`、`WS_ATTACH_*`、`WS_TITLEBAR_*`、`WS_MIN_IDLE_SEC`、`WS_JITTER_PCT`、`WS_HEADER_*`、`WS_SIDEBAR_*` 及退出码 `2..8`）。
 
 ## 文档
 
@@ -167,7 +167,7 @@ else:
 
 ## 状态
 
-- ✅ `wxsend` 支持 `bounds` / `chats` / `header` / `verify` / `open` / `send` / `stage` / `send-file` / `json`，支持 AX 侧边栏直选、OCR 空白帧检测与 AX 标题回退、`flock` 全局 GUI 锁、草稿暂存与隔离目录附件发送
+- ✅ `wxsend` 支持 `bounds` / `chats` / `header` / `verify` / `open` / `send` / `stage` / `send-file` / `json`，支持 Header 预检、AX + Vision OCR 侧边栏直选、OCR 空白帧检测与 AX 标题回退、`flock` 全局 GUI 锁、草稿暂存与隔离目录附件发送
 - ✅ `src/outbox.py` 提供纯 stdlib 文件队列（`0700`/`0600` 原子写入与单消费者 `flock` 排空）
 - ✅ `SendGuard` + `bridge.py` 已补齐白名单、多级配额、去重/防群发、静默时段、熔断器、人工审批队列、`stage` 草稿模式及防 XSS 看板
 - ✅ `ilink.py` 提供官方 iLink Bot（1:1 QR/长轮询 + 本地只读指令 `/stats` `/search` `/dossier` `/recalls` + 主机端隔离白名单锁 `/ilink/approve` `/ilink/reject`）
