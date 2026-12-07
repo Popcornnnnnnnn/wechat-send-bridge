@@ -151,5 +151,4 @@ else:
 
 ## 许可
 
-尚未选定（推送前需要定）。本仓库不链接、也不派生任何 GPL 或腾讯代码，
-MIT / Apache-2.0 都适用。
+MIT License — 见 [LICENSE](LICENSE)。本仓库不链接、也不派生任何 GPL 或腾讯代码。

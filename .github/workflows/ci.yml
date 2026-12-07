@@ -1,0 +1,19 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-test-sanitize:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build wxsend
+        run: make clean && make
+      - name: Run unit tests
+        run: make test
+      - name: Run sanitization checks
+        run: make sanitize
