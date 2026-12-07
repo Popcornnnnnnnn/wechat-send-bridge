@@ -1161,7 +1161,8 @@ static CGRect resolveSidebarBox(CGRect winRect, CGRect headerBox) {
   double dy = envDouble("WS_SIDEBAR_DY", 56.0);
   double rawW = envDouble("WS_SIDEBAR_W", 0.0);
   double rawH = envDouble("WS_SIDEBAR_H", 0.0);
-  double w = (rawW > 0.0) ? rawW : fmax(120.0, headerBox.origin.x - dx);
+  double availW = headerBox.origin.x - dx;
+  double w = (rawW > 0.0) ? rawW : ((availW > 0.0) ? availW : 254.0);
   double h = (rawH > 0.0) ? rawH : fmax(120.0, winRect.size.height - dy);
   return CGRectMake(dx, dy, w, h);
 }
@@ -1170,7 +1171,7 @@ static NSString *stripSidebarTimestampSuffix(NSString *s) {
   if (!s.length) return @"";
   NSRegularExpression *tsSuffix = [NSRegularExpression
       regularExpressionWithPattern:
-          @"(?:\\s+(?:\\d{1,2}:\\d{2}|\\d{4}[/-]\\d{1,2}[/-]\\d{1,2}|\\d{1,2}[/-]\\d{1,2}|\\d{1,2}月\\d{1,2}日|昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|Yesterday|Today|Mon|Tue|Wed|Thu|Fri|Sat|Sun))+\\s*$"
+          @"(?:(?:\\s*(?:(?<!\\d)\\d{1,2}:\\d{2}|(?<!\\d)\\d{4}[/-]\\d{1,2}[/-]\\d{1,2}|(?<!\\d)\\d{1,2}[/-]\\d{1,2}|(?<!\\d)\\d{1,2}月\\d{1,2}日|昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天]))|(?:\\s+\\b(?:Yesterday|Today|Mon|Tue|Wed|Thu|Fri|Sat|Sun)\\b))+\\s*$"
                            options:NSRegularExpressionCaseInsensitive
                              error:nil];
   NSString *stripped = [tsSuffix
@@ -1182,6 +1183,20 @@ static NSString *stripSidebarTimestampSuffix(NSString *s) {
       stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
 
+static void addUniqueOCRMatch(NSMutableArray<WXTextItem *> *bucket, WXTextItem *candidate) {
+  CGPoint candMid = CGPointMake(CGRectGetMidX(candidate.rect), CGRectGetMidY(candidate.rect));
+  for (WXTextItem *existing in bucket) {
+    if (CGRectIntersectsRect(existing.rect, candidate.rect)) {
+      return;
+    }
+    CGPoint exMid = CGPointMake(CGRectGetMidX(existing.rect), CGRectGetMidY(existing.rect));
+    if (fabs(exMid.y - candMid.y) < 12.0 && fabs(exMid.x - candMid.x) < 40.0) {
+      return;
+    }
+  }
+  [bucket addObject:candidate];
+}
+
 typedef NS_ENUM(NSInteger, WXOCROpenStatus) {
   WXOCROpenMatched = 0,
   WXOCROpenCaptureFailed = 1,
@@ -1190,8 +1205,8 @@ typedef NS_ENUM(NSInteger, WXOCROpenStatus) {
 };
 
 static WXOCROpenStatus performOCRSidebarOpen(int wid, CGRect winRect, CGRect sidebarBox,
-                                             NSString *targetName, int jitterPct,
-                                             NSString **errOut) {
+                                             CGRect headerBox, NSString *targetName,
+                                             int jitterPct, NSString **errOut) {
   NSString *trimmedTarget = [targetName
       stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
   NSString *normTarget = normalizeTitle(trimmedTarget);
@@ -1213,15 +1228,15 @@ static WXOCROpenStatus performOCRSidebarOpen(int wid, CGRect winRect, CGRect sid
   NSMutableArray<WXTextItem *> *strippedMatches = [NSMutableArray array];
   for (WXTextItem *item in items) {
     if ([item.text isEqualToString:trimmedTarget]) {
-      [exactMatches addObject:item];
+      addUniqueOCRMatch(exactMatches, item);
     }
     NSString *nt = normalizeTitle(item.text);
     if (nt.length && [nt isEqualToString:normTarget]) {
-      [normMatches addObject:item];
+      addUniqueOCRMatch(normMatches, item);
     }
     NSString *st = normalizeTitle(stripSidebarTimestampSuffix(item.text));
     if (st.length && [st isEqualToString:normTarget]) {
-      [strippedMatches addObject:item];
+      addUniqueOCRMatch(strippedMatches, item);
     }
   }
 
@@ -1263,6 +1278,14 @@ static WXOCROpenStatus performOCRSidebarOpen(int wid, CGRect winRect, CGRect sid
   if (!CGRectContainsPoint(winRect, mid)) {
     if (errOut) {
       *errOut = [NSString stringWithFormat:@"matched OCR sidebar text is outside window for %@",
+                                           trimmedTarget];
+    }
+    return WXOCROpenNoMatch;
+  }
+  if (envDouble("WS_SIDEBAR_W", 0.0) <= 0.0 && headerBox.origin.x > sidebarBox.origin.x &&
+      mid.x >= winRect.origin.x + headerBox.origin.x) {
+    if (errOut) {
+      *errOut = [NSString stringWithFormat:@"matched OCR sidebar text crosses header divider for %@",
                                            trimmedTarget];
     }
     return WXOCROpenNoMatch;
@@ -1931,8 +1954,8 @@ static int runMutatingCommand(WXMutatingRequest *req) {
       usedSearchOpen = YES;
     } else if ([req.openMode isEqualToString:@"ocr"]) {
       NSString *ocrOpenErr = nil;
-      WXOCROpenStatus ocrStatus =
-          performOCRSidebarOpen(wid, r, sidebarBox, targetDisplayName, jitterPct, &ocrOpenErr);
+      WXOCROpenStatus ocrStatus = performOCRSidebarOpen(
+          wid, r, sidebarBox, req.headerBox, targetDisplayName, jitterPct, &ocrOpenErr);
       if (ocrStatus != WXOCROpenMatched) {
         return failCommand(req.jsonMode, 6, req.jsonTarget,
                            ocrOpenErr ?: @"OCR sidebar chat not found");
@@ -1950,11 +1973,15 @@ static int runMutatingCommand(WXMutatingRequest *req) {
       } else if ([req.openMode isEqualToString:@"ax"]) {
         return failCommand(req.jsonMode, 6, req.jsonTarget,
                            axOpenErr ?: @"AX chat not found");
+      } else if ([req.verifyMode isEqualToString:@"off"]) {
+        // Never click OCR sidebar candidates without post-open header verification.
+        performSearchOpen(targetDisplayName, r, searchDX, searchDY, useCmdF, jitterPct);
+        usedSearchOpen = YES;
       } else {
         // auto: AX had no rows/match -> try Vision OCR sidebar before search fallback.
         NSString *ocrOpenErr = nil;
         WXOCROpenStatus ocrStatus = performOCRSidebarOpen(
-            wid, r, sidebarBox, targetDisplayName, jitterPct, &ocrOpenErr);
+            wid, r, sidebarBox, req.headerBox, targetDisplayName, jitterPct, &ocrOpenErr);
         if (ocrStatus == WXOCROpenMatched) {
           usedSearchOpen = NO;
         } else if (ocrStatus == WXOCROpenAmbiguous) {
@@ -2226,6 +2253,12 @@ int main(int argc, char **argv) {
                            attachMode];
       return failCommand(jsonMode, 2, jsonTarget, msg);
     }
+    if ((isOpen || jsonMode) && [openMode isEqualToString:@"ocr"] &&
+        [verifyMode isEqualToString:@"off"]) {
+      return failCommand(
+          jsonMode, 2, jsonTarget,
+          @"WS_OPEN_MODE=ocr requires WS_VERIFY_TARGET != off so sidebar OCR clicks are header-verified");
+    }
 
     CGRect headerBox = CGRectMake(
         envDouble("WS_HEADER_DX", 310.0),
@@ -2291,7 +2324,9 @@ int main(int argc, char **argv) {
             fprintf(stderr, "%s\n", (ocrErr ?: @"OCR sidebar listing failed").UTF8String);
             return 6;
           } else if (!axTrusted) {
-            fprintf(stderr, "Accessibility permission required\n");
+            fprintf(stderr,
+                    "Accessibility permission missing and Vision OCR sidebar fallback failed (%s — check Screen Recording permission)\n",
+                    (ocrErr ?: @"unavailable").UTF8String);
             return 5;
           }
         } else if (!axTrusted && [openMode isEqualToString:@"ax"]) {

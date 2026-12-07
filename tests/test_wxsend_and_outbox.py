@@ -377,7 +377,20 @@ class TestWxsendCLIValidation(unittest.TestCase):
                 self.assertEqual(parsed["state"], "failed")
                 self.assertEqual(parsed["exit_code"], 2)
 
-            # WS_OPEN_MODE=ocr and WS_SIDEBAR_* pass validation and reach GUI lock acquisition (exit 8)
+            # WS_OPEN_MODE=ocr requires WS_VERIFY_TARGET != off on mutating open/json commands
+            for bad_args, bad_stdin in ((["open", "File Transfer"], None), (["json"], json.dumps({"target": "filehelper", "body": "hi"}))):
+                ocr_no_verify = _run_wxsend(
+                    bad_args,
+                    stdin_text=bad_stdin,
+                    env_overrides={
+                        **base_env,
+                        "WS_OPEN_MODE": "ocr",
+                        "WS_VERIFY_TARGET": "off",
+                    },
+                )
+                self.assertEqual(ocr_no_verify.returncode, 2, msg=ocr_no_verify.stderr)
+
+            # WS_OPEN_MODE=ocr with verification and WS_SIDEBAR_* pass validation and reach GUI lock (exit 8)
             held_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
             try:
                 fcntl.flock(held_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
