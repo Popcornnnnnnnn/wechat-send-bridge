@@ -26,6 +26,9 @@ venv/
 __pycache__/
 *.pyc
 
-# Local rules with real wxids / contact names
+# Local rules with real wxids / contact names and runtime state
 autoreply-rules.local.json
 reply-rules.local.json
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

@@ -1,0 +1,744 @@
+from __future__ import annotations
+
+import http.client
+import http.server
+import json
+import os
+import random
+import socket
+import stat
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+from bridge import (
+    BridgeApp,
+    DASH,
+    MAX_REQUEST_BYTES,
+    OneBotTransport,
+    WxSendTransport,
+    make_server,
+)
+from guard import GuardConfig, SendGuard
+
+
+class FakeClock:
+    def __init__(self, initial: float = 1_700_000_000.0) -> None:
+        self.now = initial
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> float:
+        self.now += seconds
+        return self.now
+
+
+class TestBridgeServer(unittest.TestCase):
+    def _http(
+        self, base_url: str, method: str, path: str, body: dict | None = None
+    ) -> tuple[int, dict | list | str, dict[str, str]]:
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(base_url + path, data=data, method=method)
+        if body is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                raw = resp.read().decode("utf-8")
+                hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                ct = hdrs.get("content-type", "")
+                parsed = json.loads(raw) if "application/json" in ct else raw
+                return resp.status, parsed, hdrs
+        except urllib.error.HTTPError as err:
+            try:
+                raw = err.read().decode("utf-8")
+                hdrs = {k.lower(): v for k, v in err.headers.items()}
+                try:
+                    parsed = json.loads(raw)
+                except Exception:
+                    parsed = raw
+                return err.code, parsed, hdrs
+            finally:
+                err.close()
+
+    def _start_server(
+        self,
+        cfg: GuardConfig,
+        *,
+        clock: FakeClock | None = None,
+        rules: dict | None = None,
+        sender_fn=None,
+    ):
+        clk = clock or FakeClock()
+        sent: list[tuple[str, str, str]] = []
+
+        def default_sender(target: str, text: str, display_name: str = "") -> tuple[bool, str]:
+            sent.append((target, text, display_name))
+            return True, '{"state":"sent"}'
+
+        guard = SendGuard(cfg, clock=clk, local_time_fn=time.gmtime, rng=random.Random(7))
+        app = BridgeApp(
+            guard=guard,
+            sender=sender_fn or default_sender,
+            rules_loader=lambda: (rules if rules is not None else {}),
+            self_wxid="wxid_me",
+            reply_prefix="auto:",
+            enable_self_echo=False,
+            log_fn=lambda _m: None,
+        )
+        srv = make_server("127.0.0.1", 0, app=app)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        host, port = srv.server_address
+        base_url = f"http://{host}:{port}"
+        return srv, app, guard, sent, clk, base_url
+
+    def _stop_server(self, srv, app, guard) -> None:
+        srv.shutdown()
+        srv.server_close()
+        app.shutdown()
+        guard.close()
+
+    def test_send_guardrails_and_circuit_breaker(self) -> None:
+        cfg = GuardConfig(
+            allowed_targets=("filehelper",),
+            require_allowlist=True,
+            min_target_interval=10.0,
+            min_global_interval=0.0,
+            circuit_breaker_threshold=2,
+        )
+        fail_flag = {"fail": False}
+        sent: list[tuple[str, str, str]] = []
+
+        def flaky_sender(target: str, text: str, display_name: str = "") -> tuple[bool, str]:
+            if fail_flag["fail"]:
+                return False, "window not frontmost"
+            sent.append((target, text, display_name))
+            return True, "ok"
+
+        srv, app, guard, _, clk, base = self._start_server(cfg, sender_fn=flaky_sender)
+        try:
+            # Allowed target succeeds
+            code, data, _ = self._http(
+                base, "POST", "/send", {"target": "filehelper", "text": "ping 1"}
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(data["status"], "ok")
+            self.assertEqual(len(sent), 1)
+
+            # Non-allowlisted target returns 403
+            code, data, _ = self._http(
+                base, "POST", "/send", {"target": "stranger", "text": "hello"}
+            )
+            self.assertEqual(code, 403)
+            self.assertEqual(data["code"], "target_not_allowlisted")
+
+            # Immediate repeat to filehelper returns 429 with Retry-After
+            code, data, hdrs = self._http(
+                base, "POST", "/send", {"target": "filehelper", "text": "ping 2"}
+            )
+            self.assertEqual(code, 429)
+            self.assertEqual(data["code"], "rate_limited")
+            self.assertIn("retry-after", hdrs)
+
+            # Advance clock and fail twice -> 502 and trips circuit breaker
+            fail_flag["fail"] = True
+            for idx in range(2):
+                clk.advance(15.0)
+                code, data, _ = self._http(
+                    base, "POST", "/send", {"target": "filehelper", "text": f"fail {idx}"}
+                )
+                self.assertEqual(code, 502)
+                self.assertEqual(data["status"], "failed")
+
+            # Now paused -> 403 queue_paused
+            clk.advance(15.0)
+            code, data, _ = self._http(
+                base, "POST", "/send", {"target": "filehelper", "text": "after trip"}
+            )
+            self.assertEqual(code, 403)
+            self.assertEqual(data["code"], "queue_paused")
+
+            # Check GET /status
+            code, st, _ = self._http(base, "GET", "/status")
+            self.assertEqual(code, 200)
+            self.assertTrue(st["paused"])
+            self.assertTrue(st["paused_reason"].startswith("circuit_breaker:"))
+        finally:
+            self._stop_server(srv, app, guard)
+
+    def test_approval_queue_approve_reject_and_control(self) -> None:
+        cfg = GuardConfig(
+            allowed_targets=("filehelper",),
+            approval_mode="non_allowlist",
+            min_target_interval=0.0,
+            min_global_interval=0.0,
+        )
+        fail_state = {"fail": False}
+        sent: list[tuple[str, str, str]] = []
+
+        def sender(target: str, text: str, display_name: str = "") -> tuple[bool, str]:
+            if fail_state["fail"]:
+                return False, "transport error"
+            sent.append((target, text, display_name))
+            return True, "delivered"
+
+        srv, app, guard, _, _, base = self._start_server(cfg, sender_fn=sender)
+        try:
+            # Non-allowlisted target queued for approval (202)
+            code, data, _ = self._http(
+                base,
+                "POST",
+                "/send",
+                {"target": "alice", "display_name": "Alice", "text": "hello alice"},
+            )
+            self.assertEqual(code, 202)
+            self.assertEqual(data["status"], "approval_required")
+            appr_id = data["approval_id"]
+
+            # Listed in GET /approvals
+            code, items, _ = self._http(base, "GET", "/approvals")
+            self.assertEqual(code, 200)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["id"], appr_id)
+
+            # Pause via /control -> /approve denied 403 and remains pending
+            code, ctl, _ = self._http(
+                base, "POST", "/control", {"paused": True, "reason": "hold"}
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(ctl["paused"])
+
+            code, den, _ = self._http(base, "POST", "/approve", {"id": appr_id})
+            self.assertEqual(code, 403)
+            self.assertEqual(den["code"], "queue_paused")
+            self.assertEqual(len(self._http(base, "GET", "/approvals")[1]), 1)
+
+            # Resume via /control
+            code, ctl, _ = self._http(base, "POST", "/control", {"paused": False})
+            self.assertEqual(code, 200)
+            self.assertFalse(ctl["paused"])
+
+            # Transport failure keeps approval pending and returns 502
+            fail_state["fail"] = True
+            code, failed, _ = self._http(base, "POST", "/approve", {"id": appr_id})
+            self.assertEqual(code, 502)
+            self.assertEqual(failed["approval"]["status"], "pending")
+
+            # Retry approve when transport succeeds -> 200 and status becomes approved
+            fail_state["fail"] = False
+            code, ok_resp, _ = self._http(base, "POST", "/approve", {"id": appr_id})
+            self.assertEqual(code, 200)
+            self.assertEqual(ok_resp["approval"]["status"], "approved")
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0], ("alice", "hello alice", "Alice"))
+
+            # Re-approving returns 409 conflict
+            code, conflict, _ = self._http(base, "POST", "/approve", {"id": appr_id})
+            self.assertEqual(code, 409)
+
+            # Create second approval and reject it
+            code, data2, _ = self._http(
+                base, "POST", "/send", {"target": "bob", "text": "hello bob"}
+            )
+            self.assertEqual(code, 202)
+            appr_id2 = data2["approval_id"]
+            code, rej, _ = self._http(
+                base, "POST", "/reject", {"id": appr_id2, "note": "not now"}
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(rej["approval"]["status"], "rejected")
+            self.assertEqual(self._http(base, "GET", "/approvals")[1], [])
+        finally:
+            self._stop_server(srv, app, guard)
+
+    def test_onebot_async_humanized_delay_and_pause_abort(self) -> None:
+        cfg = GuardConfig(
+            allowed_targets=("alice",),
+            min_target_interval=0.0,
+            min_global_interval=0.0,
+            reply_delay_min=0.05,
+            reply_delay_max=0.05,
+            reply_chars_per_sec=1000.0,
+            reply_delay_cap=1.0,
+        )
+        rules = {
+            "allow_groups": False,
+            "rules": [
+                {
+                    "senders": ["alice"],
+                    "contains": "ping",
+                    "reply": "auto: pong {text}",
+                    "target": "alice",
+                    "target_name": "Alice",
+                }
+            ],
+        }
+        srv, app, guard, sent, _, base = self._start_server(cfg, rules=rules)
+        try:
+            # Ignored cases: group, xml, reply_prefix, self message
+            for ev in (
+                {
+                    "post_type": "message",
+                    "user_id": "alice",
+                    "group_id": "g1@chatroom",
+                    "message": [{"type": "text", "data": {"text": "ping"}}],
+                },
+                {
+                    "post_type": "message",
+                    "user_id": "alice",
+                    "message": [{"type": "text", "data": {"text": "<msg/>"}}],
+                },
+                {
+                    "post_type": "message",
+                    "user_id": "alice",
+                    "message": [{"type": "text", "data": {"text": "auto: loop"}}],
+                },
+                {
+                    "post_type": "message",
+                    "user_id": "wxid_me",
+                    "self_id": "wxid_me",
+                    "message": [{"type": "text", "data": {"text": "ping"}}],
+                },
+            ):
+                code, resp, _ = self._http(base, "POST", "/onebot", ev)
+                self.assertEqual(code, 200)
+                self.assertEqual(resp["status"], "ok")
+            self.assertTrue(app.wait_idle(timeout=2.0))
+            self.assertEqual(sent, [])
+
+            # Valid inbound event enqueues async reply and delivers after delay
+            t0 = time.monotonic()
+            code, resp, _ = self._http(
+                base,
+                "POST",
+                "/onebot",
+                {
+                    "post_type": "message",
+                    "user_id": "alice",
+                    "sender": {"nickname": "Alice"},
+                    "message": [{"type": "text", "data": {"text": "ping"}}],
+                },
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(resp["status"], "ok")
+            self.assertTrue(app.wait_idle(timeout=2.0))
+            elapsed = time.monotonic() - t0
+            self.assertGreaterEqual(elapsed, 0.04)
+            self.assertEqual(sent, [("alice", "auto: pong ping", "Alice")])
+        finally:
+            self._stop_server(srv, app, guard)
+
+        # Pause during delay slice aborts before transport is invoked
+        cfg_slow = GuardConfig(
+            allowed_targets=("alice",),
+            reply_delay_min=0.8,
+            reply_delay_max=0.8,
+            reply_chars_per_sec=1000.0,
+            reply_delay_cap=2.0,
+        )
+        srv2, app2, guard2, sent2, _, base2 = self._start_server(cfg_slow, rules=rules)
+        try:
+            self._http(
+                base2,
+                "POST",
+                "/onebot",
+                {
+                    "post_type": "message",
+                    "user_id": "alice",
+                    "message": [{"type": "text", "data": {"text": "ping"}}],
+                },
+            )
+            code, _, _ = self._http(
+                base2, "POST", "/control", {"paused": True, "reason": "abort test"}
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(app2.wait_idle(timeout=1.5))
+            self.assertEqual(sent2, [])
+        finally:
+            self._stop_server(srv2, app2, guard2)
+
+        # Self-echo & default_reply + GET /events check
+        cfg3 = GuardConfig(
+            allowed_targets=("filehelper", "bob"),
+            min_target_interval=0.0,
+            min_global_interval=0.0,
+            reply_delay_min=0.0,
+            reply_delay_max=0.0,
+            reply_chars_per_sec=1000.0,
+            reply_delay_cap=0.0,
+        )
+        rules3 = {"enable_self_echo": True, "default_reply": "ack: {text}"}
+        srv3, app3, guard3, sent3, _, base3 = self._start_server(cfg3, rules=rules3)
+        try:
+            self._http(
+                base3,
+                "POST",
+                "/onebot",
+                {
+                    "post_type": "message",
+                    "user_id": "filehelper",
+                    "message": [{"type": "text", "data": {"text": "test self"}}],
+                },
+            )
+            self._http(
+                base3,
+                "POST",
+                "/onebot",
+                {
+                    "post_type": "message",
+                    "user_id": "bob",
+                    "sender": {"nickname": "Bob"},
+                    "message": [{"type": "text", "data": {"text": "hey"}}],
+                },
+            )
+            self.assertTrue(app3.wait_idle(timeout=2.0))
+            self.assertEqual(
+                sent3,
+                [
+                    ("filehelper", "auto: test self", "File Transfer"),
+                    ("bob", "ack: hey", "Bob"),
+                ],
+            )
+            code, events, _ = self._http(base3, "GET", "/events")
+            self.assertEqual(code, 200)
+            self.assertGreaterEqual(len(events), 4)
+        finally:
+            self._stop_server(srv3, app3, guard3)
+
+    def test_wxsend_subprocess_transport(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_script = Path(tmp) / "fake_wxsend_ok.py"
+            ok_script.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "req = json.load(sys.stdin)\n"
+                "assert req['target'] == 'filehelper'\n"
+                "assert req['display_name'] == 'File Transfer'\n"
+                "assert req['body'] == 'hi'\n"
+                "print(json.dumps({'state': 'sent', 'target': req['target']}))\n",
+                encoding="utf-8",
+            )
+            os.chmod(ok_script, stat.S_IRWXU)
+
+            t_ok = WxSendTransport(str(ok_script))
+            ok, detail = t_ok("filehelper", "hi", "File Transfer")
+            self.assertTrue(ok)
+            self.assertIn('"sent"', detail)
+
+            err_script = Path(tmp) / "fake_wxsend_err.py"
+            err_script.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "sys.stdin.read()\n"
+                "print(json.dumps({'state': 'failed', 'detail': 'header mismatch', 'exit_code': 6}))\n"
+                "sys.exit(6)\n",
+                encoding="utf-8",
+            )
+            os.chmod(err_script, stat.S_IRWXU)
+
+            t_err = WxSendTransport(str(err_script))
+            ok2, detail2 = t_err("alice", "hi", "Alice")
+            self.assertFalse(ok2)
+            self.assertEqual(detail2, "header mismatch")
+
+    def test_dashboard_xss_escaping(self) -> None:
+        cfg = GuardConfig()
+        srv, app, guard, _, _, base = self._start_server(cfg)
+        try:
+            code, html_body, _ = self._http(base, "GET", "/")
+            self.assertEqual(code, 200)
+            self.assertIsInstance(html_body, str)
+            self.assertIn("function esc(", html_body)
+            self.assertIn("Pending Approvals", html_body)
+            # Every template interpolation of event or approval fields must pass through esc()
+            self.assertNotIn("${e.", DASH)
+            self.assertNotIn("${a.", DASH)
+            self.assertIn("esc(e.text", DASH)
+            self.assertIn("esc(a.body", DASH)
+            self.assertIn("this.dataset.id", DASH)
+            self.assertIn('id="dn"', DASH)
+        finally:
+            self._stop_server(srv, app, guard)
+
+    def test_unknown_get_returns_404_and_non_string_send_returns_400(self) -> None:
+        cfg = GuardConfig()
+        srv, app, guard, _, _, base = self._start_server(cfg)
+        try:
+            code, body, _ = self._http(base, "GET", "/favicon.ico")
+            self.assertEqual(code, 404)
+            self.assertEqual(body["status"], "not found")
+
+            code, html_idx, _ = self._http(base, "GET", "/index.html")
+            self.assertEqual(code, 200)
+            self.assertIn("WeChat auto-reply monitor", html_idx)
+
+            for bad_payload in (
+                {"target": 123, "text": "hi"},
+                {"target": "filehelper", "text": ["hi"]},
+                {"target": "filehelper", "text": "hi", "display_name": 99},
+                {"target": "filehelper", "text": "hi", "is_group": "yes"},
+            ):
+                code, err, _ = self._http(base, "POST", "/send", bad_payload)
+                self.assertEqual(code, 400, msg=f"payload={bad_payload!r}")
+        finally:
+            self._stop_server(srv, app, guard)
+
+    def test_rule_target_override_and_group_message_type(self) -> None:
+        cfg = GuardConfig(
+            allowed_targets=("alice", "bob"),
+            min_target_interval=0.0,
+            min_global_interval=0.0,
+            reply_delay_min=0.0,
+            reply_delay_max=0.0,
+            reply_chars_per_sec=1000.0,
+            reply_delay_cap=0.0,
+        )
+        rules = {
+            "allow_groups": False,
+            "rules": [
+                {
+                    "senders": ["alice"],
+                    "contains": "forward",
+                    "reply": "fwd: {text}",
+                    "target": "bob",
+                }
+            ],
+        }
+        srv, app, guard, sent, _, base = self._start_server(cfg, rules=rules)
+        try:
+            # Rule overrides target without target_name -> must NOT leak Alice into display_name
+            code, _, _ = self._http(
+                base,
+                "POST",
+                "/onebot",
+                {
+                    "post_type": "message",
+                    "user_id": "alice",
+                    "sender": {"nickname": "Alice"},
+                    "message": [{"type": "text", "data": {"text": "forward me"}}],
+                },
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(app.wait_idle(timeout=2.0))
+            self.assertEqual(sent, [("bob", "fwd: forward me", "bob")])
+
+            # message_type='group' without group_id must still be blocked when allow_groups=False
+            code, _, _ = self._http(
+                base,
+                "POST",
+                "/onebot",
+                {
+                    "post_type": "message",
+                    "message_type": "group",
+                    "user_id": "alice",
+                    "sender": {"nickname": "Alice"},
+                    "message": [{"type": "text", "data": {"text": "forward me"}}],
+                },
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(app.wait_idle(timeout=2.0))
+            self.assertEqual(len(sent), 1)
+
+            # Malformed sender / message[0].data must not crash handler
+            code, _, _ = self._http(
+                base,
+                "POST",
+                "/onebot",
+                {
+                    "post_type": "message",
+                    "user_id": "alice",
+                    "sender": "not-a-dict",
+                    "message": [{"type": "text", "data": "not-a-dict"}],
+                },
+            )
+            self.assertEqual(code, 200)
+        finally:
+            self._stop_server(srv, app, guard)
+
+    def test_content_length_limits_and_csrf_guards(self) -> None:
+        cfg = GuardConfig(
+            allowed_targets=("filehelper",),
+            min_target_interval=0.0,
+            min_global_interval=0.0,
+        )
+        srv, app, guard, sent, _, base = self._start_server(cfg)
+        parsed = urllib.parse.urlparse(base)
+        host, port = parsed.hostname or "127.0.0.1", parsed.port or 80
+        try:
+            # Oversized Content-Length -> 413 (send raw HTTP header without uploading 1 MiB)
+            with socket.create_connection((host, port), timeout=5) as sock:
+                req = (
+                    f"POST /send HTTP/1.1\r\n"
+                    f"Host: {host}:{port}\r\n"
+                    f"Content-Length: {MAX_REQUEST_BYTES + 1}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii")
+                sock.sendall(req)
+                raw_resp = sock.recv(4096).decode("utf-8", errors="replace")
+            self.assertIn("413", raw_resp.splitlines()[0])
+
+            # Invalid / negative Content-Length -> 400
+            for bad_len in ("abc", "-5"):
+                with socket.create_connection((host, port), timeout=5) as sock:
+                    req = (
+                        f"POST /send HTTP/1.1\r\n"
+                        f"Host: {host}:{port}\r\n"
+                        f"Content-Length: {bad_len}\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("ascii")
+                    sock.sendall(req)
+                    raw_resp = sock.recv(4096).decode("utf-8", errors="replace")
+                self.assertIn("400", raw_resp.splitlines()[0], msg=f"len={bad_len}")
+
+            # CSRF: cross-site Sec-Fetch-Site -> 403
+            conn = http.client.HTTPConnection(host, port, timeout=5)
+            payload = json.dumps({"target": "filehelper", "text": "hi"})
+            conn.request(
+                "POST",
+                "/send",
+                body=payload,
+                headers={"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"},
+            )
+            r_sfs = conn.getresponse()
+            r_sfs.read()
+            conn.close()
+            self.assertEqual(r_sfs.status, 403)
+
+            # CSRF: mismatched Origin -> 403
+            conn = http.client.HTTPConnection(host, port, timeout=5)
+            conn.request(
+                "POST",
+                "/send",
+                body=payload,
+                headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+            )
+            r_orig = conn.getresponse()
+            r_orig.read()
+            conn.close()
+            self.assertEqual(r_orig.status, 403)
+
+            # Matching Origin + same-origin Sec-Fetch-Site -> 200
+            conn = http.client.HTTPConnection(host, port, timeout=5)
+            conn.request(
+                "POST",
+                "/send",
+                body=payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "Origin": f"http://{host}:{port}",
+                    "Sec-Fetch-Site": "same-origin",
+                },
+            )
+            r_ok = conn.getresponse()
+            r_ok.read()
+            conn.close()
+            self.assertEqual(r_ok.status, 200)
+            self.assertEqual(len(sent), 1)
+        finally:
+            self._stop_server(srv, app, guard)
+
+    def test_concurrent_approve_delivers_only_once(self) -> None:
+        cfg = GuardConfig(
+            allowed_targets=("filehelper",),
+            approval_mode="non_allowlist",
+            min_target_interval=0.0,
+            min_global_interval=0.0,
+        )
+        entered = threading.Event()
+        release = threading.Event()
+        sent: list[tuple[str, str, str]] = []
+        sent_lock = threading.Lock()
+
+        def slow_sender(target: str, text: str, display_name: str = "") -> tuple[bool, str]:
+            entered.set()
+            release.wait(timeout=2.0)
+            with sent_lock:
+                sent.append((target, text, display_name))
+            return True, "sent"
+
+        srv, app, guard, _, _, base = self._start_server(cfg, sender_fn=slow_sender)
+        try:
+            code, data, _ = self._http(
+                base, "POST", "/send", {"target": "alice", "text": "race check"}
+            )
+            self.assertEqual(code, 202)
+            appr_id = data["approval_id"]
+
+            results: list[int] = []
+            res_lock = threading.Lock()
+
+            def caller() -> None:
+                c, _, _ = self._http(base, "POST", "/approve", {"id": appr_id})
+                with res_lock:
+                    results.append(c)
+
+            t1 = threading.Thread(target=caller)
+            t2 = threading.Thread(target=caller)
+            t1.start()
+            self.assertTrue(entered.wait(timeout=2.0))
+            t2.start()
+            t2.join(timeout=2.0)
+            release.set()
+            t1.join(timeout=2.0)
+
+            self.assertEqual(sorted(results), [200, 409])
+            self.assertEqual(len(sent), 1)
+        finally:
+            self._stop_server(srv, app, guard)
+
+    def test_onebot_transport(self) -> None:
+        received: list[tuple[str, dict]] = []
+        mode = {"resp": {"status": "ok", "retcode": 0}, "http_code": 200}
+
+        class MockOneBotHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n))
+                received.append((self.headers.get("Authorization") or "", body))
+                raw = json.dumps(mode["resp"]).encode("utf-8")
+                self.send_response(mode["http_code"])
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockOneBotHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        host, port = srv.server_address
+        try:
+            tr = OneBotTransport(
+                send_api=f"http://{host}:{port}/send_private_msg",
+                token="tok123",
+                timeout=3.0,
+            )
+            ok, detail = tr("alice", "hello")
+            self.assertTrue(ok)
+            self.assertIn('"ok"', detail)
+            self.assertEqual(received[0][0], "Bearer tok123")
+            self.assertEqual(received[0][1]["user_id"], "alice")
+
+            mode["resp"] = {"status": "failed", "retcode": 100}
+            ok2, _ = tr("alice", "fail-json")
+            self.assertFalse(ok2)
+
+            mode["http_code"] = 500
+            ok3, detail3 = tr("alice", "fail-http")
+            self.assertFalse(ok3)
+            self.assertTrue(detail3.startswith("ERR "))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()
