@@ -12,7 +12,8 @@
 | `wxsend` | macOS 原生小程序，用 CGEvent + Accessibility 驱动**官方**微信 UI：AX 侧边栏/搜索选会话 → OCR/AX 校验标题 → 粘贴文本或隔离目录发文件/暂存草稿 → `flock` 串行锁 | 只发合成键鼠与读 AX，不注入 |
 | `outbox` (`src/outbox.py`) | 零外部依赖的本地 JSON 出站队列（`queue/`、`archive/`、`failed/`，`0700`/`0600` 权限与单消费者 `flock`），支持草稿暂存与附件校验 | 不碰，按序调用 `wxsend json` |
 | `guard` (`src/guard.py`) | 零外部依赖（Python 3.9+ stdlib + SQLite）的出站安全闸门：白名单、频控配额、去重/防群发、静默时段、熔断器、人工审批队列 | 不碰 |
-| `bridge` (`src/bridge.py`) | 本地 HTTP 桥 + 拟人延迟工作线程 + 实时看板，支持 `onebot` 或 `wxsend` 传输 | 不碰，只调发送接口 |
+| `bridge` (`src/bridge.py`) | 本地 HTTP 桥 + 拟人延迟工作线程 + 实时看板，支持 `onebot`、`wxsend`、`ilink` 及 `stage` 草稿模式 | 不碰，只调发送接口 |
+| `ilink` (`src/ilink.py`) | 官方微信 ClawBot / iLink Bot HTTP 客户端、主机端隔离白名单锁与移动端只读查询指令（需本地 MCP loopback API） | 不碰桌面进程，仅走官方 Bot API |
 
 ## 它不是什么
 
@@ -109,7 +110,8 @@ else:
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `BRIDGE_TRANSPORT` | `onebot` | 发送传输后端：`onebot` 或 `wxsend` |
+| `BRIDGE_TRANSPORT` | `onebot` | 发送传输后端：`onebot`、`wxsend` 或 `ilink` |
+| `BRIDGE_SEND_MODE` | `send` | 发送模式：`send` 或 `stage`（仅草稿暂存，需 `wxsend` 支持 `draft_only`） |
 | `WXSEND_BIN` | `./wxsend` | `wxsend` 可执行文件路径 |
 | `ONEBOT_SEND_API` | `http://127.0.0.1:58080/send_private_msg` | OneBot 发送地址 |
 | `ONEBOT_TOKEN` | 空 | OneBot Bearer Token |
@@ -155,6 +157,7 @@ else:
 
 - [docs/DESIGN.md](docs/DESIGN.md) — 读写两侧的边界、为什么不含注入版、上游 GPL 归属与贡献方式
 - [docs/TRANSPORT.md](docs/TRANSPORT.md) — `wxsend` 的 JSON 契约、Vision OCR 校验、坐标标定与退出码
+- [docs/ILINK.md](docs/ILINK.md) — 官方 iLink / ClawBot 接入、主机端白名单隔离锁与移动端只读查询指令
 - [docs/SANITIZATION.md](docs/SANITIZATION.md) — 发布前剥离了什么、自检命令
 - [SAFETY.md](SAFETY.md) — 风险分层与多层护栏规则
 
@@ -162,8 +165,9 @@ else:
 
 - ✅ `wxsend` 支持 `bounds` / `chats` / `header` / `verify` / `open` / `send` / `stage` / `send-file` / `json`，支持 AX 侧边栏直选、OCR 空白帧检测与 AX 标题回退、`flock` 全局 GUI 锁、草稿暂存与隔离目录附件发送
 - ✅ `src/outbox.py` 提供纯 stdlib 文件队列（`0700`/`0600` 原子写入与单消费者 `flock` 排空）
-- ✅ `SendGuard` + `bridge.py` 已补齐白名单、多级配额、去重/防群发、静默时段、熔断器、人工审批队列及防 XSS 看板
-- ✅ `make test` 与 `make sanitize` 覆盖核心护栏、Outbox 队列、`wxsend` 参数/锁/附件校验、HTTP 桥及脱敏检查
+- ✅ `SendGuard` + `bridge.py` 已补齐白名单、多级配额、去重/防群发、静默时段、熔断器、人工审批队列、`stage` 草稿模式及防 XSS 看板
+- ✅ `ilink.py` 提供官方 iLink Bot（1:1 QR/长轮询 + 本地只读指令 `/stats` `/search` `/dossier` `/recalls` + 主机端隔离白名单锁 `/ilink/approve` `/ilink/reject`）
+- ✅ `make test` 与 `make sanitize` 覆盖核心护栏、Outbox 队列、`wxsend` 参数/锁/附件校验、HTTP 桥、iLink 适配器及脱敏检查
 - ⚠️ 风险仍以**行为风险**为主（参见 [SAFETY.md](SAFETY.md)）：UI 搜索/坐标仍受当前窗口尺寸与权限影响；窗口小于 900×600、微信不在前台、用户正在键鼠操作、AX 匹配存在同名歧义或标题校验失败时，`wxsend` 会直接拒绝发送
 
 ## 许可

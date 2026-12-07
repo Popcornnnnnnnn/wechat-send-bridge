@@ -6,15 +6,18 @@ either via an OneBot HTTP endpoint (BRIDGE_TRANSPORT=onebot) or via the
 injection-free wxsend binary (BRIDGE_TRANSPORT=wxsend).
 
 Endpoints:
-  GET  /            Live dashboard (status, quotas, approvals, events)
-  GET  /events      Recent event log (JSON list)
-  GET  /status      SendGuard state, counts, limits, and config summary
-  GET  /approvals   Pending (or ?status=all) manual approvals
-  POST /onebot      Receive forwarded events -> humanized delay queue -> SendGuard
-  POST /send        Manual send protected by SendGuard
-  POST /control     Pause or resume SendGuard {"paused": bool, "reason": str}
-  POST /approve     Approve and deliver a pending approval {"id": str}
-  POST /reject      Reject a pending approval {"id": str}
+  GET  /               Live dashboard (status, quotas, approvals, iLink senders, events)
+  GET  /events         Recent event log (JSON list)
+  GET  /status         SendGuard state, send_mode, counts, limits, and config summary
+  GET  /approvals      Pending (or ?status=all) manual approvals
+  GET  /ilink/pending  Localhost-only list of pending/approved/blocked iLink senders
+  POST /onebot         Receive forwarded events -> humanized delay queue -> SendGuard
+  POST /send           Manual send/stage protected by SendGuard
+  POST /control        Pause/resume or switch send_mode {"paused": bool, "send_mode": str}
+  POST /approve        Approve and deliver/stage a pending approval {"id": str}
+  POST /reject         Reject a pending approval {"id": str}
+  POST /ilink/approve  Localhost-only host approval {"sender_id": str}
+  POST /ilink/reject   Localhost-only host rejection {"sender_id": str}
 """
 from __future__ import annotations
 
@@ -35,6 +38,13 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 from guard import GuardConfig, GuardDecision, SendGuard
+from ilink import (
+    ILinkClient,
+    ILinkConfig,
+    ILinkStore,
+    ILinkTransport,
+    process_ilink_message,
+)
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _REPO_ROOT = os.path.dirname(_HERE)
@@ -50,8 +60,34 @@ RULES_FILE = os.environ.get(
 REPLY_PREFIX = os.environ.get("REPLY_PREFIX", "auto:")
 ENABLE_SELF_ECHO = os.environ.get("ENABLE_SELF_ECHO", "0") == "1"
 BRIDGE_TRANSPORT = os.environ.get("BRIDGE_TRANSPORT", "onebot").strip().lower() or "onebot"
+BRIDGE_SEND_MODE = os.environ.get("BRIDGE_SEND_MODE", "send").strip().lower() or "send"
 WXSEND_BIN = os.environ.get("WXSEND_BIN", os.path.join(_REPO_ROOT, "wxsend"))
 MAX_REQUEST_BYTES = 1_048_576
+_SEND_MODES = ("send", "stage")
+
+
+def _normalize_send_mode(mode: Optional[str]) -> str:
+    norm = (mode if mode is not None else os.environ.get("BRIDGE_SEND_MODE", BRIDGE_SEND_MODE)).strip().lower() or "send"
+    if norm not in _SEND_MODES:
+        raise ValueError(f"unsupported BRIDGE_SEND_MODE: {mode!r} (expected 'send' or 'stage')")
+    return norm
+
+
+def _is_staged_result(res: str, draft_only: bool) -> bool:
+    text = str(res or "").strip()
+    if text:
+        for line in reversed(text.splitlines()):
+            candidate = line.strip()
+            if not candidate:
+                continue
+            try:
+                obj = json.loads(candidate)
+            except Exception:
+                continue
+            if isinstance(obj, dict) and "state" in obj:
+                return obj.get("state") == "staged"
+            break
+    return bool(draft_only)
 
 
 def now() -> str:
@@ -109,9 +145,16 @@ class OneBotTransport:
         self.timeout = timeout
 
     def __call__(
-        self, target: str, text: str, display_name: str = ""
+        self,
+        target: str,
+        text: str,
+        display_name: str = "",
+        *,
+        draft_only: bool = False,
     ) -> tuple[bool, str]:
         del display_name
+        if draft_only:
+            return False, "ERR draft_only is not supported by onebot transport"
         body = json.dumps(
             {"user_id": target, "message": [{"type": "text", "data": {"text": text}}]}
         ).encode("utf-8")
@@ -155,15 +198,21 @@ class WxSendTransport:
         self.timeout = timeout
 
     def __call__(
-        self, target: str, text: str, display_name: str = ""
+        self,
+        target: str,
+        text: str,
+        display_name: str = "",
+        *,
+        draft_only: bool = False,
     ) -> tuple[bool, str]:
-        payload = json.dumps(
-            {
-                "target": target,
-                "display_name": display_name or target,
-                "body": text,
-            }
-        ).encode("utf-8")
+        req_obj: dict[str, Any] = {
+            "target": target,
+            "display_name": display_name or target,
+            "body": text,
+        }
+        if draft_only:
+            req_obj["draft_only"] = True
+        payload = json.dumps(req_obj).encode("utf-8")
         try:
             proc = subprocess.run(
                 [self.bin_path, "json"],
@@ -191,7 +240,7 @@ class WxSendTransport:
                     parsed = obj
                     break
 
-        if proc.returncode == 0 and parsed is not None and parsed.get("state") == "sent":
+        if proc.returncode == 0 and parsed is not None and parsed.get("state") in ("sent", "staged"):
             return True, stdout_text
 
         if parsed is not None and parsed.get("detail"):
@@ -202,7 +251,7 @@ class WxSendTransport:
 
 def build_transport(
     transport_name: Optional[str] = None,
-) -> Callable[[str, str, str], tuple[bool, str]]:
+) -> Callable[..., tuple[bool, str]]:
     name = (
         transport_name
         if transport_name is not None
@@ -212,6 +261,8 @@ def build_transport(
         return OneBotTransport()
     if name == "wxsend":
         return WxSendTransport()
+    if name == "ilink":
+        return ILinkTransport()
     raise ValueError(f"unsupported BRIDGE_TRANSPORT: {name!r}")
 
 
@@ -222,29 +273,42 @@ def send_text(target: str, text: str, display_name: str = "") -> str:
 
 
 def _invoke_sender(
-    sender: Callable[..., Any], target: str, text: str, display_name: str
+    sender: Callable[..., Any],
+    target: str,
+    text: str,
+    display_name: str,
+    *,
+    draft_only: bool = False,
 ) -> tuple[bool, str]:
     try:
         sig = inspect.signature(sender)
+    except (ValueError, TypeError):
+        if draft_only:
+            return False, "ERR draft_only is not supported by configured transport"
+        res = sender(target, text, display_name)
+    else:
         params = list(sig.parameters.values())
         accepts_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+        accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+        accepts_draft = accepts_kwargs or ("draft_only" in sig.parameters)
+        if draft_only and not accepts_draft:
+            return False, "ERR draft_only is not supported by configured transport"
         positional = [
             p
             for p in params
             if p.kind
             in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
         ]
+        kw: dict[str, Any] = {"draft_only": True} if (draft_only and accepts_draft) else {}
         if accepts_varargs or len(positional) >= 3 or "display_name" in sig.parameters:
-            res = sender(target, text, display_name)
+            res = sender(target, text, display_name, **kw)
         else:
-            res = sender(target, text)
-    except (ValueError, TypeError):
-        res = sender(target, text, display_name)
+            res = sender(target, text, **kw)
 
     if isinstance(res, tuple) and len(res) == 2:
         return bool(res[0]), str(res[1])
     if isinstance(res, dict):
-        ok = res.get("state") == "sent" or res.get("ok") is True
+        ok = res.get("state") in ("sent", "staged") or res.get("ok") is True
         return ok, json.dumps(res)
     if isinstance(res, str):
         return (not res.startswith("ERR ")), res
@@ -274,10 +338,11 @@ class _QueuedReply:
     is_group: bool
     tag: str
     delay: float
+    draft_only: bool = False
 
 
 class BridgeApp:
-    """Stateful coordinator for HTTP routes, SendGuard, and humanized auto-replies."""
+    """Stateful coordinator for HTTP routes, SendGuard, iLink quarantine, and auto-replies."""
 
     def __init__(
         self,
@@ -288,12 +353,16 @@ class BridgeApp:
         self_wxid: Optional[str] = None,
         reply_prefix: Optional[str] = None,
         enable_self_echo: Optional[bool] = None,
+        send_mode: Optional[str] = None,
+        ilink_config: Optional[ILinkConfig] = None,
+        ilink_store: Optional[ILinkStore] = None,
+        ilink_client: Optional[ILinkClient] = None,
+        start_ilink_poller: bool = False,
         log_fn: Optional[Callable[[str], None]] = None,
         start_worker: bool = True,
     ) -> None:
         self._owns_guard = guard is None
         self.guard = guard if guard is not None else SendGuard(GuardConfig.from_env())
-        self.sender = sender if sender is not None else build_transport()
         self.rules_loader = rules_loader if rules_loader is not None else load_rules
         self.self_wxid = (
             self_wxid if self_wxid is not None else os.environ.get("SELF_WXID", SELF_WXID)
@@ -307,7 +376,65 @@ class BridgeApp:
             self.enable_self_echo = enable_self_echo
         else:
             self.enable_self_echo = os.environ.get("ENABLE_SELF_ECHO", "0") == "1"
+        self.send_mode = _normalize_send_mode(send_mode)
+        self._send_mode_lock = threading.Lock()
         self.log = log_fn if log_fn is not None else default_log
+
+        if ilink_config is not None:
+            self.ilink_config = ilink_config
+        else:
+            cfg = ILinkConfig.from_env()
+            if cfg.state_db_path is None and self.guard.config.state_file:
+                cfg = ILinkConfig(
+                    base_url=cfg.base_url,
+                    token_file=cfg.token_file,
+                    state_db_path=self.guard.config.state_file,
+                    poll_timeout_seconds=cfg.poll_timeout_seconds,
+                    mcp_api_url=cfg.mcp_api_url,
+                    mcp_api_token=cfg.mcp_api_token,
+                    max_reply_len=cfg.max_reply_len,
+                    bot_type=cfg.bot_type,
+                    channel_version=cfg.channel_version,
+                )
+            self.ilink_config = cfg
+
+        if ilink_store is not None:
+            self._owns_ilink_store = False
+            self.ilink_store = ilink_store
+        elif ilink_client is not None:
+            self._owns_ilink_store = False
+            self.ilink_store = ilink_client.store
+        else:
+            self._owns_ilink_store = True
+            self.ilink_store = ILinkStore(self.ilink_config.state_db_path)
+
+        if ilink_client is not None:
+            self.ilink_client: Optional[ILinkClient] = ilink_client
+        else:
+            self.ilink_client = None
+
+        if sender is not None:
+            self.sender = sender
+            if self.ilink_client is None and isinstance(self.sender, ILinkTransport):
+                self.ilink_client = self.sender.client
+        else:
+            transport_name = (
+                os.environ.get("BRIDGE_TRANSPORT", BRIDGE_TRANSPORT).strip().lower()
+                or "onebot"
+            )
+            if transport_name == "ilink":
+                if self.ilink_client is None:
+                    self.ilink_client = ILinkClient(
+                        self.ilink_config, store=self.ilink_store
+                    )
+                self.sender = ILinkTransport(client=self.ilink_client)
+            else:
+                self.sender = build_transport(transport_name)
+
+        if start_ilink_poller and self.ilink_client is None:
+            self.ilink_client = ILinkClient(
+                self.ilink_config, store=self.ilink_store
+            )
 
         self.events: collections.deque[dict[str, Any]] = collections.deque(maxlen=300)
         self._events_lock = threading.Lock()
@@ -316,6 +443,7 @@ class BridgeApp:
         self._worker_cond = threading.Condition()
         self._pending_tasks = 0
         self._worker: Optional[threading.Thread] = None
+        self._ilink_thread: Optional[threading.Thread] = None
 
         if start_worker:
             self._worker = threading.Thread(
@@ -323,27 +451,63 @@ class BridgeApp:
             )
             self._worker.start()
 
-    def add_event(self, direction: str, target: str, text: str, result: str = "") -> None:
-        with self._events_lock:
-            self.events.append(
-                {
-                    "t": now(),
-                    "dir": direction,
-                    "target": target,
-                    "text": text,
-                    "result": result,
-                }
+        if start_ilink_poller and self.ilink_client is not None:
+            self._ilink_thread = threading.Thread(
+                target=self._ilink_poll_loop, name="bridge-ilink-poller", daemon=True
             )
+            self._ilink_thread.start()
+
+    def status(self) -> dict[str, Any]:
+        st = self.guard.status()
+        with self._send_mode_lock:
+            st["send_mode"] = self.send_mode
+        st["ilink_pending"] = len(self.ilink_store.list_senders(status="pending"))
+        return st
+
+    def _is_stage_mode(self) -> bool:
+        with self._send_mode_lock:
+            return self.send_mode == "stage"
+
+    def add_event(
+        self,
+        direction: str,
+        target: str,
+        text: str,
+        result: str = "",
+        *,
+        mode: str = "",
+        state: str = "",
+    ) -> None:
+        ev: dict[str, Any] = {
+            "t": now(),
+            "dir": direction,
+            "target": target,
+            "text": text,
+            "result": result,
+        }
+        if mode:
+            ev["mode"] = mode
+        if state:
+            ev["state"] = state
+        with self._events_lock:
+            self.events.append(ev)
 
     def get_events(self) -> list[dict[str, Any]]:
         with self._events_lock:
             return list(self.events)
 
     def send_via_transport(
-        self, target: str, text: str, display_name: str = ""
+        self,
+        target: str,
+        text: str,
+        display_name: str = "",
+        *,
+        draft_only: bool = False,
     ) -> tuple[bool, str]:
         try:
-            return _invoke_sender(self.sender, target, text, display_name)
+            return _invoke_sender(
+                self.sender, target, text, display_name, draft_only=draft_only
+            )
         except Exception as e:
             return False, "ERR " + repr(e)
 
@@ -355,6 +519,7 @@ class BridgeApp:
         display_name: str,
         is_group: bool,
         tag: str,
+        draft_only: bool = False,
     ) -> float:
         delay = self.guard.compute_human_delay(reply)
         item = _QueuedReply(
@@ -364,6 +529,7 @@ class BridgeApp:
             is_group=is_group,
             tag=tag,
             delay=delay,
+            draft_only=draft_only,
         )
         with self._worker_cond:
             self._pending_tasks += 1
@@ -385,7 +551,13 @@ class BridgeApp:
         self._queue.put(None)
         if self._worker is not None and self._worker.is_alive():
             self._worker.join(timeout=timeout)
-        if self._owns_guard:
+        if self._ilink_thread is not None and self._ilink_thread.is_alive():
+            self._ilink_thread.join(timeout=timeout)
+        ilink_alive = self._ilink_thread is not None and self._ilink_thread.is_alive()
+        worker_alive = self._worker is not None and self._worker.is_alive()
+        if self._owns_ilink_store and not ilink_alive:
+            self.ilink_store.close()
+        if self._owns_guard and not (ilink_alive or worker_alive):
             self.guard.close()
 
     def _worker_loop(self) -> None:
@@ -452,15 +624,40 @@ class BridgeApp:
             )
             return
 
+        effective_draft = bool(item.draft_only or self._is_stage_mode())
         ok, res = self.send_via_transport(
-            item.target, item.reply, display_name=item.display_name
+            item.target,
+            item.reply,
+            display_name=item.display_name,
+            draft_only=effective_draft,
         )
-        self.guard.record_outcome(decision.reservation_id, ok=ok, detail=res)
+        staged = ok and _is_staged_result(res, effective_draft)
+        self.guard.record_outcome(
+            decision.reservation_id, ok=ok, detail=res, staged=staged
+        )
         if ok:
-            self.add_event("out", item.target, item.reply, f"{item.tag} {res}")
-            self.log(f"{item.tag} reply -> {item.target} {item.reply!r} => {res}")
+            delivery_state = "staged" if staged else "sent"
+            mode_label = "stage" if staged else "send"
+            self.add_event(
+                "out",
+                item.target,
+                item.reply,
+                f"{item.tag} {delivery_state}: {res}",
+                mode=mode_label,
+                state=delivery_state,
+            )
+            self.log(
+                f"{item.tag} {delivery_state} -> {item.target} {item.reply!r} => {res}"
+            )
         else:
-            self.add_event("err", item.target, item.reply, f"{item.tag} failed {res}")
+            self.add_event(
+                "err",
+                item.target,
+                item.reply,
+                f"{item.tag} failed {res}",
+                mode="stage" if effective_draft else "send",
+                state="failed",
+            )
             self.log(f"{item.tag} reply FAILED -> {item.target} {item.reply!r} => {res}")
 
     def handle_manual_send(self, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -475,11 +672,18 @@ class BridgeApp:
             return 400, {"status": "bad_request", "reason": "display_name must be a string"}
         if "is_group" in req and not isinstance(req["is_group"], bool):
             return 400, {"status": "bad_request", "reason": "is_group must be boolean"}
+        if (
+            "draft_only" in req
+            and req["draft_only"] is not None
+            and not isinstance(req["draft_only"], bool)
+        ):
+            return 400, {"status": "bad_request", "reason": "draft_only must be boolean"}
 
         t = raw_target.strip()
         m = raw_text.strip()
         display_name = raw_dn.strip()
         is_group = bool(req.get("is_group", False))
+        draft_only = self._is_stage_mode() or bool(req.get("draft_only", False))
 
         if not t or not m:
             return 400, {"status": "target and text required"}
@@ -513,41 +717,91 @@ class BridgeApp:
                 "retry_after": decision.retry_after,
             }
 
-        ok, res = self.send_via_transport(t, m, display_name=display_name)
-        self.guard.record_outcome(decision.reservation_id, ok=ok, detail=res)
+        ok, res = self.send_via_transport(
+            t, m, display_name=display_name, draft_only=draft_only
+        )
+        staged = ok and _is_staged_result(res, draft_only)
+        self.guard.record_outcome(
+            decision.reservation_id, ok=ok, detail=res, staged=staged
+        )
         if ok:
-            self.add_event("out", t, m, "manual " + res)
-            self.log("manual send -> %s %r => %s" % (t, m, res))
+            delivery_state = "staged" if staged else "sent"
+            mode_label = "stage" if staged else "send"
+            self.add_event(
+                "out",
+                t,
+                m,
+                f"manual {delivery_state}: {res}",
+                mode=mode_label,
+                state=delivery_state,
+            )
+            self.log("manual %s -> %s %r => %s" % (delivery_state, t, m, res))
             return 200, {
                 "status": "ok",
+                "state": delivery_state,
+                "draft_only": draft_only,
                 "result": res,
                 "reservation_id": decision.reservation_id,
             }
 
-        self.add_event("err", t, m, "manual failed " + res)
+        self.add_event(
+            "err",
+            t,
+            m,
+            "manual failed " + res,
+            mode="stage" if draft_only else "send",
+            state="failed",
+        )
         self.log("manual send FAILED -> %s %r => %s" % (t, m, res))
         return 502, {
             "status": "failed",
             "result": res,
             "reservation_id": decision.reservation_id,
-            "guard_status": self.guard.status(),
+            "guard_status": self.status(),
         }
 
     def handle_control(self, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        paused = req.get("paused")
-        if not isinstance(paused, bool):
-            return 400, {"status": "bad_request", "reason": "boolean 'paused' required"}
-        reason = str(req.get("reason") or "")
-        st = self.guard.set_paused(paused, reason)
-        self.add_event("ctl", "guard", "paused" if paused else "resumed", reason)
-        self.log(f"guard control paused={paused} reason={reason!r}")
-        return 200, {"status": "ok", **st}
+        has_paused = "paused" in req
+        has_mode = "send_mode" in req
+        if not has_paused and not has_mode:
+            return 400, {
+                "status": "bad_request",
+                "reason": "boolean 'paused' or 'send_mode' required",
+            }
+        if has_paused:
+            paused = req.get("paused")
+            if not isinstance(paused, bool):
+                return 400, {"status": "bad_request", "reason": "boolean 'paused' required"}
+            reason = str(req.get("reason") or "")
+            self.guard.set_paused(paused, reason)
+            self.add_event("ctl", "guard", "paused" if paused else "resumed", reason)
+            self.log(f"guard control paused={paused} reason={reason!r}")
+        if has_mode:
+            raw_mode = req.get("send_mode")
+            if not isinstance(raw_mode, str):
+                return 400, {"status": "bad_request", "reason": "send_mode must be 'send' or 'stage'"}
+            try:
+                norm_mode = _normalize_send_mode(raw_mode)
+            except ValueError as exc:
+                return 400, {"status": "bad_request", "reason": str(exc)}
+            with self._send_mode_lock:
+                self.send_mode = norm_mode
+            self.add_event("ctl", "bridge", f"send_mode={norm_mode}", norm_mode, mode=norm_mode)
+            self.log(f"bridge send_mode={norm_mode}")
+        return 200, {"status": "ok", **self.status()}
 
     def handle_approve(self, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         raw_id = req.get("id") if "id" in req else req.get("approval_id")
         approval_id = raw_id.strip() if isinstance(raw_id, str) else ""
         if not approval_id:
             return 400, {"status": "bad_request", "reason": "approval id required"}
+        if (
+            "draft_only" in req
+            and req["draft_only"] is not None
+            and not isinstance(req["draft_only"], bool)
+        ):
+            return 400, {"status": "bad_request", "reason": "draft_only must be boolean"}
+        draft_only = self._is_stage_mode() or bool(req.get("draft_only", False))
 
         claim_status, appr = self.guard.claim_approval(approval_id)
         if claim_status == "not_found" or appr is None:
@@ -583,14 +837,29 @@ class BridgeApp:
                 appr["target"],
                 appr["body"],
                 display_name=appr.get("display_name") or "",
+                draft_only=draft_only,
             )
-            self.guard.record_outcome(decision.reservation_id, ok=ok, detail=res)
+            staged = ok and _is_staged_result(res, draft_only)
+            self.guard.record_outcome(
+                decision.reservation_id, ok=ok, detail=res, staged=staged
+            )
             if ok:
+                delivery_state = "staged" if staged else "sent"
+                mode_label = "stage" if staged else "send"
                 updated = self.guard.resolve_approval(approval_id, True)
-                self.add_event("out", appr["target"], appr["body"], "approved " + res)
-                self.log(f"approval delivered -> {appr['target']} id={approval_id}")
+                self.add_event(
+                    "out",
+                    appr["target"],
+                    appr["body"],
+                    f"approved {delivery_state}: {res}",
+                    mode=mode_label,
+                    state=delivery_state,
+                )
+                self.log(f"approval {delivery_state} -> {appr['target']} id={approval_id}")
                 return 200, {
                     "status": "ok",
+                    "state": delivery_state,
+                    "draft_only": draft_only,
                     "result": res,
                     "approval": updated,
                 }
@@ -604,7 +873,7 @@ class BridgeApp:
                 "status": "failed",
                 "result": res,
                 "approval": restored,
-                "guard_status": self.guard.status(),
+                "guard_status": self.status(),
             }
         except Exception:
             self.guard.release_approval(approval_id)
@@ -638,6 +907,93 @@ class BridgeApp:
         self.add_event("ctl", appr["target"], appr["body"], "rejected")
         self.log(f"approval rejected -> {appr['target']} id={approval_id}")
         return 200, {"status": "ok", "approval": updated}
+
+    def list_ilink_senders(self, status: Optional[str] = None) -> list[dict[str, Any]]:
+        return self.ilink_store.list_senders(status=status)
+
+    def handle_ilink_approve(self, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        raw_sender = req.get("sender_id")
+        sender_id = raw_sender.strip() if isinstance(raw_sender, str) else ""
+        if not sender_id:
+            return 400, {"status": "bad_request", "reason": "sender_id required"}
+        raw_dn = req.get("display_name", "")
+        if raw_dn is None:
+            raw_dn = ""
+        if not isinstance(raw_dn, str):
+            return 400, {"status": "bad_request", "reason": "display_name must be a string"}
+
+        rec = self.ilink_store.set_sender_status(
+            sender_id, "approved", display_name=raw_dn.strip()
+        )
+        self.guard.allow_target(sender_id)
+        self.add_event("ctl", sender_id, "ilink_sender_approved", "approved")
+        self.log(f"ilink sender approved on host -> {sender_id}")
+        return 200, {"status": "ok", "sender": rec, "guard_status": self.status()}
+
+    def handle_ilink_reject(self, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        raw_sender = req.get("sender_id")
+        sender_id = raw_sender.strip() if isinstance(raw_sender, str) else ""
+        if not sender_id:
+            return 400, {"status": "bad_request", "reason": "sender_id required"}
+
+        rec = self.ilink_store.set_sender_status(sender_id, "blocked")
+        self.guard.block_target(sender_id)
+        self.add_event("ctl", sender_id, "ilink_sender_blocked", "blocked")
+        self.log(f"ilink sender blocked on host -> {sender_id}")
+        return 200, {"status": "ok", "sender": rec, "guard_status": self.status()}
+
+    def handle_ilink_message(self, msg: dict[str, Any]) -> dict[str, Any]:
+        transport_fn = (
+            ILinkTransport(self.ilink_client)
+            if self.ilink_client is not None
+            else self.send_via_transport
+        )
+        return process_ilink_message(
+            msg,
+            config=self.ilink_config,
+            guard=self.guard,
+            store=self.ilink_store,
+            client=self.ilink_client,
+            transport=transport_fn,
+            bridge_handler=self.handle_event,
+            event_logger=self.add_event,
+        )
+
+    def poll_ilink_once(self, *, timeout: Optional[float] = None) -> list[dict[str, Any]]:
+        if self.ilink_client is None or self._stop_event.is_set():
+            return []
+        cursor_before = self.ilink_store.get_sync_cursor()
+        resp = self.ilink_client.get_updates(timeout=timeout, commit_cursor=False)
+        if self._stop_event.is_set():
+            return []
+        msgs = resp.get("msgs") or []
+        results: list[dict[str, Any]] = []
+        if isinstance(msgs, list):
+            for msg in msgs:
+                if self._stop_event.is_set():
+                    return results
+                if isinstance(msg, dict):
+                    results.append(self.handle_ilink_message(msg))
+        new_cursor = resp.get("get_updates_buf")
+        if (
+            not self._stop_event.is_set()
+            and isinstance(new_cursor, str)
+            and new_cursor
+            and new_cursor != cursor_before
+        ):
+            self.ilink_store.set_sync_cursor(new_cursor)
+        return results
+
+    def _ilink_poll_loop(self) -> None:
+        while not self._stop_event.is_set() and self.ilink_client is not None:
+            try:
+                self.poll_ilink_once()
+            except Exception as exc:
+                if self._stop_event.is_set():
+                    break
+                self.log(f"ilink poll error: {exc!r}")
+                delay = self.ilink_client.next_backoff_seconds()
+                self._stop_event.wait(max(0.5, delay))
 
     def handle_event(self, ev: dict[str, Any]) -> dict[str, Any]:
         post_type = ev.get("post_type")
@@ -678,6 +1034,7 @@ class BridgeApp:
             return {"queued": False, "reason": "group_disabled"}
 
         max_len = self.guard.config.max_body_len
+        global_draft = bool(rules.get("draft_only", False)) or self._is_stage_mode()
 
         rule_list = rules.get("rules")
         if isinstance(rule_list, list):
@@ -702,14 +1059,22 @@ class BridgeApp:
                     continue
                 fallback_name = "" if (custom_target and custom_target != user) else sender_name
                 display_name = str(r.get("target_name") or fallback_name or target).strip()
+                rule_draft = global_draft or bool(r.get("draft_only", False))
                 delay = self._enqueue_reply(
                     target=target,
                     reply=reply,
                     display_name=display_name,
                     is_group=is_group_event or target.endswith("@chatroom"),
                     tag="rule",
+                    draft_only=rule_draft,
                 )
-                return {"queued": True, "tag": "rule", "target": target, "delay": delay}
+                return {
+                    "queued": True,
+                    "tag": "rule",
+                    "target": target,
+                    "delay": delay,
+                    "draft_only": rule_draft,
+                }
 
         if (self.self_wxid and user == self.self_wxid) or user == "filehelper":
             if not (self.enable_self_echo or rules.get("enable_self_echo")):
@@ -726,8 +1091,15 @@ class BridgeApp:
                 display_name="File Transfer",
                 is_group=False,
                 tag="self",
+                draft_only=global_draft,
             )
-            return {"queued": True, "tag": "self", "target": "filehelper", "delay": delay}
+            return {
+                "queued": True,
+                "tag": "self",
+                "target": "filehelper",
+                "delay": delay,
+                "draft_only": global_draft,
+            }
 
         default_reply = str(rules.get("default_reply") or "").strip()
         if default_reply and user:
@@ -741,8 +1113,15 @@ class BridgeApp:
                 display_name=(sender_name or user).strip(),
                 is_group=is_group_event or user.endswith("@chatroom"),
                 tag="default",
+                draft_only=global_draft,
             )
-            return {"queued": True, "tag": "default", "target": user, "delay": delay}
+            return {
+                "queued": True,
+                "tag": "default",
+                "target": user,
+                "delay": delay,
+                "draft_only": global_draft,
+            }
 
         self.log("no rule for user %s; ignored (safe default)" % user)
         return {"queued": False, "reason": "no_matching_rule"}
@@ -756,34 +1135,42 @@ h3{margin:16px 0 8px;font-size:13px;color:#aaa}
 table{border-collapse:collapse;width:100%}
 td,th{padding:4px 8px;border-bottom:1px solid #2a2a2a;text-align:left;vertical-align:top}
 th{color:#888;font-weight:500}
-.in{color:#7ad} .out{color:#9e9} .err{color:#f77} .ctl{color:#db8}
+.in{color:#7ad} .out{color:#9e9} .err{color:#f77} .ctl{color:#db8} .stage{color:#7cd}
 input,button{font:13px inherit;padding:5px 8px;border-radius:6px;border:1px solid #333;background:#1b1b1b;color:#ddd}
 button{cursor:pointer} .bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0}
 .mono{font-family:ui-monospace,Menlo,monospace}
 .pill{padding:3px 9px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid #333}
 .pill.ok{background:#132a18;color:#7ee089;border-color:#234e2c}
 .pill.paused{background:#341616;color:#ff8a8a;border-color:#612424}
+.pill.stage{background:#122536;color:#7ccbff;border-color:#234866}
 </style></head><body>
 <h2>WeChat auto-reply monitor</h2>
 <div class="bar">
   <span id="pill" class="pill ok">Loading...</span>
   <button id="toggleBtn" onclick="togglePause()">Pause</button>
-  <span class="mono" style="color:#aaa">1m: <span id="q1m">-</span> &nbsp; 1h: <span id="q1h">-</span> &nbsp; 24h: <span id="q1d">-</span> &nbsp; failures: <span id="qfail">0</span></span>
+  <span id="modePill" class="pill ok">Mode: send</span>
+  <button id="modeBtn" onclick="toggleSendMode()">Switch to Stage</button>
+  <span class="mono" style="color:#aaa">1m: <span id="q1m">-</span> &nbsp; 1h: <span id="q1h">-</span> &nbsp; 24h: <span id="q1d">-</span> &nbsp; staged: <span id="qstaged">0</span> &nbsp; failures: <span id="qfail">0</span></span>
 </div>
-<div class="bar"><span class="in">in</span> received &nbsp; <span class="out">out</span> auto-sent &nbsp; <span class="err">err</span> failed &nbsp; <span class="ctl">ctl</span> guard</div>
+<div class="bar"><span class="in">in</span> received &nbsp; <span class="out">out</span> auto-sent &nbsp; <span class="stage">staged</span> draft-staged &nbsp; <span class="err">err</span> failed &nbsp; <span class="ctl">ctl</span> guard</div>
 <div class="bar">
   <input id="t" placeholder="target id / filehelper" style="width:200px">
   <input id="dn" placeholder="display_name (optional, e.g. File Transfer)" style="width:240px">
   <input id="m" placeholder="test message" style="width:260px">
+  <label class="mono" style="color:#aaa"><input type="checkbox" id="draftOnly"> Draft only (stage)</label>
   <button onclick="sendTest()">Send test</button>
   <span id="st" class="mono" style="color:#888"></span>
 </div>
 <h3>Pending Approvals (<span id="apCount">0</span>)</h3>
 <table><thead><tr><th>target</th><th>display</th><th>body</th><th>reason</th><th>action</th></tr></thead><tbody id="apBody"></tbody></table>
+<h3>Pending iLink Senders (<span id="ilinkCount">0</span>)</h3>
+<table><thead><tr><th>sender_id</th><th>display</th><th>count</th><th>last_preview</th><th>status</th><th>action</th></tr></thead><tbody id="ilinkBody"></tbody></table>
 <h3>Events</h3>
-<table><thead><tr><th>time</th><th>dir</th><th>to/from</th><th>text</th><th>result</th></tr></thead><tbody id="b"></tbody></table>
+<table><thead><tr><th>time</th><th>dir</th><th>stage/mode</th><th>to/from</th><th>text</th><th>result</th></tr></thead><tbody id="b"></tbody></table>
 <script>
 let guardPaused = false;
+let currentSendMode = 'send';
+let sendModeSynced = false;
 function esc(s){
   return String(s == null ? '' : s)
     .replace(/&/g, '&amp;')
@@ -794,11 +1181,11 @@ function esc(s){
 }
 async function refresh(){
   try{
-    const [er, sr, ar] = await Promise.all([
-      fetch('/events'), fetch('/status'), fetch('/approvals')
+    const [er, sr, ar, ir] = await Promise.all([
+      fetch('/events'), fetch('/status'), fetch('/approvals'), fetch('/ilink/pending')
     ]);
-    const [events, status, approvals] = await Promise.all([
-      er.json(), sr.json(), ar.json()
+    const [events, status, approvals, ilinkSenders] = await Promise.all([
+      er.json(), sr.json(), ar.json(), ir.json()
     ]);
 
     guardPaused = Boolean(status.paused);
@@ -809,11 +1196,22 @@ async function refresh(){
       : 'Running';
     document.getElementById('toggleBtn').textContent = guardPaused ? 'Resume' : 'Pause';
 
+    currentSendMode = status.send_mode === 'stage' ? 'stage' : 'send';
+    const modePill = document.getElementById('modePill');
+    modePill.className = 'pill ' + (currentSendMode === 'stage' ? 'stage' : 'ok');
+    modePill.textContent = 'Mode: ' + currentSendMode;
+    document.getElementById('modeBtn').textContent = currentSendMode === 'stage' ? 'Switch to Send' : 'Switch to Stage';
+    if (!sendModeSynced) {
+      document.getElementById('draftOnly').checked = (currentSendMode === 'stage');
+      sendModeSynced = true;
+    }
+
     const c = status.counts || {};
     const lim = status.limits || {};
     document.getElementById('q1m').textContent = `${c.minute ?? 0}/${lim.max_per_minute ?? '-'}`;
     document.getElementById('q1h').textContent = `${c.hour ?? 0}/${lim.max_per_hour ?? '-'}`;
     document.getElementById('q1d').textContent = `${c.day ?? 0}/${lim.max_per_day ?? '-'}`;
+    document.getElementById('qstaged').textContent = String(c.staged ?? 0);
     document.getElementById('qfail').textContent = String(status.consecutive_failures ?? 0);
 
     document.getElementById('apCount').textContent = String(approvals.length);
@@ -823,9 +1221,23 @@ async function refresh(){
       `<button data-id="${esc(a.id)}" onclick="rejectItem(this.dataset.id)">Reject</button></td></tr>`
     ).join('');
 
+    const senders = Array.isArray(ilinkSenders) ? ilinkSenders : [];
+    const pendingIlink = senders.filter(s => s.status === 'pending').length;
+    document.getElementById('ilinkCount').textContent = String(pendingIlink);
+    document.getElementById('ilinkBody').innerHTML = senders.map(s =>
+      `<tr><td class="mono">${esc(s.sender_id)}</td><td>${esc(s.display_name||'')}</td>` +
+      `<td class="mono">${esc(s.message_count ?? 0)}</td><td>${esc(s.last_preview||'')}</td>` +
+      `<td class="mono">${esc(s.status||'')}</td>` +
+      `<td><button data-sender="${esc(s.sender_id)}" onclick="approveIlink(this.dataset.sender)">Approve</button> ` +
+      `<button data-sender="${esc(s.sender_id)}" onclick="rejectIlink(this.dataset.sender)">Reject</button></td></tr>`
+    ).join('');
+
     document.getElementById('b').innerHTML = events.map(e => {
       const dir = ['in','out','err','ctl'].includes(e.dir) ? e.dir : 'ctl';
+      const modeVal = e.state || e.mode || '';
+      const modeCls = modeVal === 'staged' || modeVal === 'stage' ? 'stage mono' : 'mono';
       return `<tr><td class="mono">${esc(e.t)}</td><td class="${dir}">${esc(e.dir)}</td>` +
+        `<td class="${modeCls}">${esc(modeVal)}</td>` +
         `<td class="mono">${esc(e.target||'')}</td><td>${esc(e.text||'')}</td>` +
         `<td class="mono">${esc(e.result||'')}</td></tr>`;
     }).join('');
@@ -838,6 +1250,17 @@ async function togglePause(){
     body: JSON.stringify({paused: !guardPaused, reason: guardPaused ? '' : 'manual dashboard pause'})
   });
   document.getElementById('st').textContent = await r.text();
+  refresh();
+}
+async function toggleSendMode(){
+  const nextMode = currentSendMode === 'stage' ? 'send' : 'stage';
+  const r = await fetch('/control', {
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({send_mode: nextMode})
+  });
+  document.getElementById('st').textContent = await r.text();
+  document.getElementById('draftOnly').checked = (nextMode === 'stage');
   refresh();
 }
 async function approveItem(id){
@@ -858,12 +1281,31 @@ async function rejectItem(id){
   document.getElementById('st').textContent = await r.text();
   refresh();
 }
+async function approveIlink(senderId){
+  const r = await fetch('/ilink/approve', {
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({sender_id: senderId})
+  });
+  document.getElementById('st').textContent = await r.text();
+  refresh();
+}
+async function rejectIlink(senderId){
+  const r = await fetch('/ilink/reject', {
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({sender_id: senderId})
+  });
+  document.getElementById('st').textContent = await r.text();
+  refresh();
+}
 async function sendTest(){
   const t = document.getElementById('t').value.trim();
   const dn = document.getElementById('dn').value.trim();
   const m = document.getElementById('m').value.trim();
+  const draftOnly = document.getElementById('draftOnly').checked;
   if(!t || !m) return;
-  const payload = dn ? {target:t, display_name:dn, text:m} : {target:t, text:m};
+  const payload = dn ? {target:t, display_name:dn, text:m, draft_only:draftOnly} : {target:t, text:m, draft_only:draftOnly};
   const r = await fetch('/send', {
     method:'POST',
     headers:{'Content-Type':'application/json'},
@@ -875,6 +1317,9 @@ async function sendTest(){
 setInterval(refresh, 1500);
 refresh();
 </script></body></html>"""
+
+
+BridgeService = BridgeApp
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -890,6 +1335,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if srv_app is None:
             raise RuntimeError("BridgeApp not bound to server")
         return srv_app
+
+    def _is_loopback_client(self) -> bool:
+        addr = str(self.client_address[0] if self.client_address else "").strip().lower()
+        return addr in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 
     def _json(
         self,
@@ -907,14 +1356,47 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
-    def _check_csrf(self) -> Optional[str]:
+    def _check_loopback_host(self) -> Optional[str]:
+        raw_host = (self.headers.get("Host") or "").strip()
+        if not raw_host:
+            if getattr(self.server, "server_address", None):
+                srv_host = str(self.server.server_address[0] or "").strip().lower()
+                if srv_host in ("127.0.0.1", "::1"):
+                    return None
+            return "missing Host header on non-loopback listener"
+        if any(ch in raw_host for ch in ("@", "/", "?", "#", " ", "\t")):
+            return f"invalid Host header blocked: {raw_host}"
+        try:
+            parsed = urllib.parse.urlsplit(f"http://{raw_host}")
+            port = parsed.port
+        except ValueError:
+            return f"invalid Host port blocked: {raw_host}"
+        if port is not None and port <= 0:
+            return f"invalid Host port blocked: {raw_host}"
+        hostname = (parsed.hostname or "").lower()
+        if hostname not in ("127.0.0.1", "localhost", "::1"):
+            return f"non-loopback Host blocked: {raw_host}"
+        if hostname == "::1":
+            low = raw_host.lower()
+            if not (low == "[::1]" or low.startswith("[::1]:")):
+                return f"non-bracketed IPv6 Host blocked: {raw_host}"
+        return None
+
+    def _check_csrf(self, *, require_loopback_host: bool = True) -> Optional[str]:
+        if require_loopback_host:
+            host_err = self._check_loopback_host()
+            if host_err is not None:
+                return host_err
         sec_fetch = self.headers.get("Sec-Fetch-Site")
         if sec_fetch is not None:
             if sec_fetch.strip().lower() not in ("same-origin", "none"):
                 return f"cross-origin Sec-Fetch-Site blocked: {sec_fetch.strip()}"
         origin = self.headers.get("Origin")
         if origin is not None:
-            origin_netloc = urllib.parse.urlparse(origin.strip()).netloc.lower()
+            origin_parsed = urllib.parse.urlsplit(origin.strip())
+            if origin_parsed.scheme.lower() not in ("http", "https"):
+                return f"cross-origin Origin blocked: {origin.strip()}"
+            origin_netloc = origin_parsed.netloc.lower()
             host_hdr = (self.headers.get("Host") or "").strip().lower()
             if not host_hdr and getattr(self.server, "server_address", None):
                 srv_host, srv_port = self.server.server_address[:2]
@@ -953,17 +1435,43 @@ class Handler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
 
+        operator_get_paths = (
+            "/",
+            "/index.html",
+            "/events",
+            "/status",
+            "/approvals",
+            "/ilink/pending",
+        )
+        if path in operator_get_paths:
+            if not self._is_loopback_client():
+                self._json({"status": "forbidden", "reason": "localhost only"}, 403)
+                return
+            host_err = self._check_loopback_host()
+            if host_err is not None:
+                self._json({"status": "forbidden", "reason": host_err}, 403)
+                return
+
         if path == "/events":
             self._json(app.get_events())
             return
         if path == "/status":
-            self._json(app.guard.status())
+            self._json(app.status())
             return
         if path == "/approvals":
             qs = urllib.parse.parse_qs(parsed.query)
             status_param = (qs.get("status") or ["pending"])[0]
             status_filter = None if status_param == "all" else status_param
             self._json(app.guard.list_approvals(status=status_filter))
+            return
+        if path == "/ilink/pending":
+            qs = urllib.parse.parse_qs(parsed.query)
+            status_param = (qs.get("status") or ["all"])[0].strip().lower()
+            if status_param not in ("all", "pending", "approved", "blocked"):
+                self._json({"status": "bad_request", "reason": "invalid status filter"}, 400)
+                return
+            status_filter = None if status_param == "all" else status_param
+            self._json(app.list_ilink_senders(status=status_filter))
             return
         if path not in ("/", "/index.html"):
             self._json({"status": "not found"}, 404)
@@ -978,12 +1486,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         app = self._app()
-        csrf_err = self._check_csrf()
+        path = urllib.parse.urlsplit(self.path).path
+        is_onebot = path in ("/onebot", "/")
+
+        if not is_onebot:
+            if not self._is_loopback_client():
+                self._json({"status": "forbidden", "reason": "localhost only"}, 403)
+                return
+            csrf_err = self._check_csrf(require_loopback_host=True)
+        else:
+            has_browser_hdrs = (
+                self.headers.get("Origin") is not None
+                or self.headers.get("Sec-Fetch-Site") is not None
+            )
+            csrf_err = self._check_csrf(require_loopback_host=has_browser_hdrs)
+
         if csrf_err is not None:
             self._json({"status": "forbidden", "reason": csrf_err}, 403)
             return
 
-        path = urllib.parse.urlsplit(self.path).path
         err_code, req = self._read_json_body()
         if err_code:
             if err_code == 400 and path in ("/onebot", "/"):
@@ -1014,6 +1535,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         if path == "/reject":
             code, payload = app.handle_reject(req)
+            self._json(payload, code)
+            return
+
+        if path == "/ilink/approve":
+            code, payload = app.handle_ilink_approve(req)
+            self._json(payload, code)
+            return
+
+        if path == "/ilink/reject":
+            code, payload = app.handle_ilink_reject(req)
             self._json(payload, code)
             return
 
@@ -1056,12 +1587,19 @@ def make_server(
 def main() -> None:
     listen = os.environ.get("BRIDGE_LISTEN", LISTEN)
     host, port = listen.rsplit(":", 1)
-    app = BridgeApp()
+    transport_name = (
+        os.environ.get("BRIDGE_TRANSPORT", BRIDGE_TRANSPORT).strip().lower() or "onebot"
+    )
+    want_poll = os.environ.get("ILINK_POLL", "").strip() == "1" or (
+        transport_name == "ilink" and bool(os.environ.get("ILINK_TOKEN_FILE", "").strip())
+    )
+    app = BridgeApp(start_ilink_poller=want_poll)
     srv = make_server(host, int(port), app=app)
-    app.log("bridge+dashboard on http://%s:%s/ (transport=%s)" % (
+    app.log("bridge+dashboard on http://%s:%s/ (transport=%s mode=%s)" % (
         host,
         port,
-        os.environ.get("BRIDGE_TRANSPORT", BRIDGE_TRANSPORT),
+        transport_name,
+        app.send_mode,
     ))
     try:
         srv.serve_forever()

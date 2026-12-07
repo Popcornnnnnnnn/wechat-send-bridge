@@ -361,6 +361,15 @@ class SendGuard:
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_approvals_status_created ON approvals(status, created_at)"
                 )
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS target_overrides (
+                        target TEXT PRIMARY KEY,
+                        status TEXT NOT NULL CHECK (status IN ('allowed', 'blocked')),
+                        updated_at REAL NOT NULL
+                    )
+                    """
+                )
                 self._conn.execute("COMMIT")
             except BaseException:
                 self._conn.execute("ROLLBACK")
@@ -394,10 +403,57 @@ class SendGuard:
                 self._conn.execute("COMMIT")
                 self._chmod_db_files()
 
-    def _effective_allowlist(self) -> tuple[set[str], set[str]]:
-        blocked = {t for t in self.config.blocked_targets if t}
-        allowed = (set(self.config.allowed_targets) | {"filehelper"}) - blocked
+    def _effective_allowlist(
+        self, *, include_implicit_filehelper: bool = True
+    ) -> tuple[set[str], set[str]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT target, status FROM target_overrides"
+            ).fetchall()
+        dyn_allowed = {str(r[0]) for r in rows if r[0] and r[1] == "allowed"}
+        dyn_blocked = {str(r[0]) for r in rows if r[0] and r[1] == "blocked"}
+        blocked = ({t for t in self.config.blocked_targets if t} - dyn_allowed) | dyn_blocked
+        allowed = set(self.config.allowed_targets) | dyn_allowed
+        if include_implicit_filehelper:
+            allowed |= {"filehelper"}
+        allowed -= blocked
         return allowed, blocked
+
+    def _set_target_override(self, target: str, status: str) -> bool:
+        clean = target.strip() if isinstance(target, str) else ""
+        if not clean:
+            return False
+        with self._tx():
+            now = float(self._clock())
+            self._conn.execute(
+                """
+                INSERT INTO target_overrides (target, status, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(target) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at
+                """,
+                (clean, status, now),
+            )
+        return True
+
+    def allow_target(self, target: str) -> bool:
+        """Persistently add a target to the dynamic allowlist."""
+        return self._set_target_override(target, "allowed")
+
+    def block_target(self, target: str) -> bool:
+        """Persistently add a target to the dynamic blocklist."""
+        return self._set_target_override(target, "blocked")
+
+    def is_target_allowlisted(
+        self, target: str, *, include_implicit_filehelper: bool = True
+    ) -> bool:
+        """Check whether target is allowed (and not blocked) under the allowlist."""
+        clean = target.strip() if isinstance(target, str) else ""
+        if not clean:
+            return False
+        allowed, blocked = self._effective_allowlist(
+            include_implicit_filehelper=include_implicit_filehelper
+        )
+        return clean not in blocked and clean in allowed
 
     def _local_midnight_epoch(self, now: float) -> float:
         lt = self._local_time_fn(now)
@@ -616,7 +672,7 @@ class SendGuard:
                 return quiet_err
 
             # 6. Sliding-window rate limits, quotas, and dedupe/broadcast check
-            active_clause = "(state = 'sent' OR (state = 'reserved' AND created_at >= ?))"
+            active_clause = "(state IN ('sent', 'staged') OR (state = 'reserved' AND created_at >= ?))"
             active_cutoff = now - _STALE_RESERVATION_SECONDS
 
             if self.config.min_target_interval > 0:
@@ -776,7 +832,12 @@ class SendGuard:
             )
 
     def record_outcome(
-        self, reservation_id: Optional[str], *, ok: bool, detail: str = ""
+        self,
+        reservation_id: Optional[str],
+        *,
+        ok: bool,
+        detail: str = "",
+        staged: bool = False,
     ) -> None:
         safe_detail = "" if detail is None else str(detail)
         with self._tx():
@@ -791,7 +852,7 @@ class SendGuard:
                     if existing[0] != "reserved":
                         should_update_state = False
                     else:
-                        new_state = "sent" if ok else "failed"
+                        new_state = ("staged" if staged else "sent") if ok else "failed"
                         self._conn.execute(
                             "UPDATE send_log SET state = ?, completed_at = ?, detail = ? WHERE id = ?",
                             (new_state, now, safe_detail, reservation_id),
@@ -989,7 +1050,7 @@ class SendGuard:
         with self._lock:
             now = float(self._clock())
             active_cutoff = now - _STALE_RESERVATION_SECONDS
-            active_clause = "(state = 'sent' OR (state = 'reserved' AND created_at >= ?))"
+            active_clause = "(state IN ('sent', 'staged') OR (state = 'reserved' AND created_at >= ?))"
 
             st = self._conn.execute(
                 "SELECT paused, paused_reason, consecutive_failures, last_failure_at, last_sent_at "
@@ -1023,13 +1084,20 @@ class SendGuard:
                     (active_cutoff, midnight_ts),
                 ).fetchone()[0]
             )
+            staged_day_count = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM send_log WHERE state = 'staged' "
+                    "AND COALESCE(completed_at, created_at) >= ?",
+                    (midnight_ts,),
+                ).fetchone()[0]
+            )
             pending_count = int(
                 self._conn.execute(
                     "SELECT COUNT(*) FROM approvals WHERE status = 'pending'"
                 ).fetchone()[0]
             )
+            effective_allowlist, effective_blocked = self._effective_allowlist()
 
-        effective_allowlist, _ = self._effective_allowlist()
         return {
             "paused": paused,
             "paused_reason": paused_reason,
@@ -1040,6 +1108,7 @@ class SendGuard:
                 "minute": minute_count,
                 "hour": hour_count,
                 "day": day_count,
+                "staged": staged_day_count,
             },
             "limits": {
                 "min_target_interval": self.config.min_target_interval,
@@ -1056,7 +1125,7 @@ class SendGuard:
             "config": {
                 "allowed_targets": sorted(effective_allowlist),
                 "require_allowlist": self.config.require_allowlist,
-                "blocked_targets": list(self.config.blocked_targets),
+                "blocked_targets": sorted(effective_blocked),
                 "allow_groups": self.config.allow_groups,
                 "block_xml_payloads": self.config.block_xml_payloads,
                 "quiet_hours": self.config.quiet_hours,
