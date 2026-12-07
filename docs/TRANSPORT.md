@@ -76,6 +76,7 @@ Stdout on failure (plus diagnostic detail on stderr):
 | `WS_VERIFY_TARGET` | `auto` | `auto` tries single-window OCR first and falls back to AX header lookup if capture fails, image is blank/uniform (`non-shareable`), or OCR returns empty; `ocr` is strictly OCR-only; `ax` uses AX only; `off` skips verification |
 | `WS_OPEN_MODE` | `auto` | `auto` tries AX `session_item_` matching first and falls back to search only if AX has no rows or no match (never on ambiguous duplicate matches); `ax` fails closed; `search` uses legacy search; `current` targets the current chat |
 | `WS_SUBMIT_MODE` | `return` | `return` posts keycode `36`; `click` clicks the Send button (`WS_SEND_DXR`/`WS_SEND_DYB`) |
+| `WS_ATTACH_MODE` | `auto` | `auto` tries `Cmd+O` then falls back to `WS_ATTACH_DX`/`WS_ATTACH_DYB` click if Open panel does not appear; `cmdo` or `click` forces one method |
 | `WS_DRAFT_ONLY` | `0` | Set to `1` to stage text/attachments without submitting |
 | `WS_USE_CMDF` | `1` | `1` focuses WeChat search with `Cmd+F`; `0` clicks `WS_SEARCH_DX/DY` instead |
 | `WS_CLICK_TITLEBAR` | `1` | `1` clicks titlebar (`WS_TITLEBAR_DX/DY`) after `activate` to ensure window focus |

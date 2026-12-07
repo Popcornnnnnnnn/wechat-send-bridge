@@ -200,21 +200,23 @@ static void printJsonResult(NSDictionary *obj) {
 }
 
 static int failJsonAndStderr(int exitCode, NSString *target, NSString *detail) {
-  fprintf(stderr, "%s\n", detail.UTF8String);
+  NSString *safeDetail = detail ?: @"failed";
+  fprintf(stderr, "%s\n", safeDetail.UTF8String);
   printJsonResult(@{
     @"state": @"failed",
     @"target": target ?: @"",
-    @"detail": detail ?: @"failed",
+    @"detail": safeDetail,
     @"exit_code": @(exitCode),
   });
   return exitCode;
 }
 
 static int failCommand(BOOL jsonMode, int exitCode, NSString *target, NSString *detail) {
+  NSString *safeDetail = detail ?: @"failed";
   if (jsonMode) {
-    return failJsonAndStderr(exitCode, target, detail);
+    return failJsonAndStderr(exitCode, target, safeDetail);
   }
-  fprintf(stderr, "%s\n", detail.UTF8String);
+  fprintf(stderr, "%s\n", safeDetail.UTF8String);
   return exitCode;
 }
 
@@ -286,7 +288,8 @@ static int acquireGuiLock(BOOL *timedOutOut, NSString **errOut) {
     return -1;
   }
 
-  int fd = open(lockPath.fileSystemRepresentation, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
+  int fd = open(lockPath.fileSystemRepresentation,
+                O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
   if (fd < 0) {
     if (errOut) {
       *errOut = [NSString stringWithFormat:@"failed to open GUI lock %@: %s",
@@ -555,9 +558,15 @@ static NSArray *axArrayValue(CFTypeRef val) {
 }
 
 static void walkAXElement(AXUIElementRef element, int depth, BOOL inOpenDialog,
-                          CFArrayRef attrNames, WXAXSnapshot *snap) {
+                          CFArrayRef attrNames, CFMutableSetRef visited, WXAXSnapshot *snap) {
   if (!element || depth > kMaxAXDepth || snap.visitedNodes >= kMaxAXNodes) {
     return;
+  }
+  if (visited) {
+    if (CFSetContainsValue(visited, element)) {
+      return;
+    }
+    CFSetAddValue(visited, element);
   }
   snap.visitedNodes += 1;
 
@@ -591,11 +600,13 @@ static void walkAXElement(AXUIElementRef element, int depth, BOOL inOpenDialog,
   }
 
   BOOL childInOpenDialog = inOpenDialog;
+  BOOL isOpenWindowTitle =
+      title && ([title isEqualToString:@"Open"] || [title isEqualToString:@"打开"] ||
+                [title isEqualToString:@"选取"] || [title isEqualToString:@"选择文件"]);
   if ([role isEqualToString:@"AXSheet"] ||
       [subrole isEqualToString:@"AXDialog"] ||
       [subrole isEqualToString:@"AXOpenPanel"] ||
-      ([role isEqualToString:(__bridge NSString *)kAXWindowRole] &&
-       [title isEqualToString:@"Open"])) {
+      ([role isEqualToString:(__bridge NSString *)kAXWindowRole] && isOpenWindowTitle)) {
     childInOpenDialog = YES;
     snap.hasOpenPanel = YES;
   }
@@ -612,6 +623,8 @@ static void walkAXElement(AXUIElementRef element, int depth, BOOL inOpenDialog,
     row.selected = selected;
     row.rect = rect;
     [snap.sessions addObject:row];
+    CFRelease(values);
+    return;
   }
 
   BOOL isChatList = [role isEqualToString:(__bridge NSString *)kAXListRole] &&
@@ -670,11 +683,12 @@ static void walkAXElement(AXUIElementRef element, int depth, BOOL inOpenDialog,
     }
     for (id rootChild in roots) {
       walkAXElement((__bridge AXUIElementRef)rootChild, depth + 1, childInOpenDialog,
-                    attrNames, snap);
+                    attrNames, visited, snap);
     }
   } else {
     for (id ch in children) {
-      walkAXElement((__bridge AXUIElementRef)ch, depth + 1, childInOpenDialog, attrNames, snap);
+      walkAXElement((__bridge AXUIElementRef)ch, depth + 1, childInOpenDialog,
+                    attrNames, visited, snap);
     }
   }
 
@@ -699,57 +713,65 @@ static WXAXSnapshot *collectAXSnapshot(pid_t pid) {
     (__bridge NSString *)kAXChildrenAttribute,
   ];
 
+  CFMutableSetRef visited = CFSetCreateMutable(kCFAllocatorDefault, 0, &kCFTypeSetCallBacks);
   WXAXSnapshot *snap = [[WXAXSnapshot alloc] init];
-  walkAXElement(app, 0, NO, (__bridge CFArrayRef)attrs, snap);
+  walkAXElement(app, 0, NO, (__bridge CFArrayRef)attrs, visited, snap);
+  if (visited) CFRelease(visited);
   CFRelease(app);
   return snap;
 }
 
+static NSString *headerStaticTextFromSnapshot(WXAXSnapshot *snap, CGRect winRect,
+                                              CGRect headerBoxPts) {
+  if (!snap || CGRectIsEmpty(winRect) || snap.staticTexts.count == 0) {
+    return nil;
+  }
+  CGRect headerScreen = CGRectMake(winRect.origin.x + headerBoxPts.origin.x,
+                                   winRect.origin.y + headerBoxPts.origin.y,
+                                   headerBoxPts.size.width,
+                                   headerBoxPts.size.height);
+  CGRect expanded = CGRectInset(headerScreen, -24.0, -16.0);
+  NSMutableArray<WXTextItem *> *inBox = [NSMutableArray array];
+  for (WXTextItem *item in snap.staticTexts) {
+    CGPoint center = CGPointMake(CGRectGetMidX(item.rect), CGRectGetMidY(item.rect));
+    if (CGRectContainsPoint(expanded, center)) {
+      [inBox addObject:item];
+    }
+  }
+  if (inBox.count == 0) return nil;
+
+  [inBox sortUsingComparator:^NSComparisonResult(WXTextItem *a, WXTextItem *b) {
+    if (fabs(a.rect.origin.y - b.rect.origin.y) > 6.0) {
+      return (a.rect.origin.y < b.rect.origin.y) ? NSOrderedAscending : NSOrderedDescending;
+    }
+    if (a.rect.origin.x < b.rect.origin.x) return NSOrderedAscending;
+    if (a.rect.origin.x > b.rect.origin.x) return NSOrderedDescending;
+    return NSOrderedSame;
+  }];
+  NSMutableArray<NSString *> *lines = [NSMutableArray array];
+  for (WXTextItem *item in inBox) {
+    if (![lines containsObject:item.text]) {
+      [lines addObject:item.text];
+    }
+  }
+  return lines.count > 0 ? [lines componentsJoinedByString:@"\n"] : nil;
+}
+
 static NSString *axHeaderTitleWithContext(pid_t pid, CGRect winRect, CGRect headerBoxPts,
-                                          NSString *observedFallback, NSString **errOut) {
+                                          NSString **errOut) {
   if (!AXIsProcessTrusted()) {
     if (errOut) *errOut = @"Accessibility permission required for AX header check";
     return nil;
   }
   WXAXSnapshot *snap = collectAXSnapshot(pid);
   if (!snap) {
-    if (observedFallback.length) return observedFallback;
     if (errOut) *errOut = @"failed to inspect AX tree";
     return nil;
   }
 
-  if (!CGRectIsEmpty(winRect) && snap.staticTexts.count > 0) {
-    CGRect headerScreen = CGRectMake(winRect.origin.x + headerBoxPts.origin.x,
-                                     winRect.origin.y + headerBoxPts.origin.y,
-                                     headerBoxPts.size.width,
-                                     headerBoxPts.size.height);
-    CGRect expanded = CGRectInset(headerScreen, -24.0, -16.0);
-    NSMutableArray<WXTextItem *> *inBox = [NSMutableArray array];
-    for (WXTextItem *item in snap.staticTexts) {
-      CGPoint center = CGPointMake(CGRectGetMidX(item.rect), CGRectGetMidY(item.rect));
-      if (CGRectContainsPoint(expanded, center)) {
-        [inBox addObject:item];
-      }
-    }
-    if (inBox.count > 0) {
-      [inBox sortUsingComparator:^NSComparisonResult(WXTextItem *a, WXTextItem *b) {
-        if (fabs(a.rect.origin.y - b.rect.origin.y) > 6.0) {
-          return (a.rect.origin.y < b.rect.origin.y) ? NSOrderedAscending : NSOrderedDescending;
-        }
-        if (a.rect.origin.x < b.rect.origin.x) return NSOrderedAscending;
-        if (a.rect.origin.x > b.rect.origin.x) return NSOrderedDescending;
-        return NSOrderedSame;
-      }];
-      NSMutableArray<NSString *> *lines = [NSMutableArray array];
-      for (WXTextItem *item in inBox) {
-        if (![lines containsObject:item.text]) {
-          [lines addObject:item.text];
-        }
-      }
-      if (lines.count > 0) {
-        return [lines componentsJoinedByString:@"\n"];
-      }
-    }
+  NSString *staticHdr = headerStaticTextFromSnapshot(snap, winRect, headerBoxPts);
+  if (staticHdr.length) {
+    return staticHdr;
   }
 
   for (WXSessionRow *row in snap.sessions) {
@@ -765,15 +787,12 @@ static NSString *axHeaderTitleWithContext(pid_t pid, CGRect winRect, CGRect head
     }
   }
 
-  if (observedFallback.length) {
-    return observedFallback;
-  }
   if (errOut) *errOut = @"no active chat header found in AX tree";
   return nil;
 }
 
 __attribute__((unused))
-static NSString *axHeaderTitle(pid_t pid, NSString *observedFallback) {
+static NSString *axHeaderTitle(pid_t pid) {
   CGRect winRect = CGRectZero;
   pid_t foundPid = 0;
   if (!findWeChat(&winRect, &foundPid, NULL) || foundPid != pid) {
@@ -784,14 +803,37 @@ static NSString *axHeaderTitle(pid_t pid, NSString *observedFallback) {
       envDouble("WS_HEADER_DY", 8.0),
       envDouble("WS_HEADER_W", 520.0),
       envDouble("WS_HEADER_H", 56.0));
-  return axHeaderTitleWithContext(pid, winRect, headerBox, observedFallback, NULL);
+  return axHeaderTitleWithContext(pid, winRect, headerBox, NULL);
 }
 
-static BOOL waitForChatMessageList(pid_t pid, int maxAttempts, useconds_t sleepUs) {
+static BOOL sessionRowMatchesTarget(WXSessionRow *row, NSString *targetName) {
+  NSString *normTarget = normalizeTitle(targetName);
+  if (!normTarget.length) return NO;
+  NSString *ns = normalizeTitle(row.idSuffix);
+  NSString *nf = normalizeTitle(row.firstLine);
+  return (ns.length && [ns isEqualToString:normTarget]) ||
+         (nf.length && [nf isEqualToString:normTarget]);
+}
+
+static BOOL waitForChatSelection(pid_t pid, CGRect winRect, CGRect headerBox,
+                                 NSString *targetName, int maxAttempts, useconds_t sleepUs) {
   for (int attempt = 0; attempt < maxAttempts; attempt++) {
     WXAXSnapshot *snap = collectAXSnapshot(pid);
     if (snap && snap.hasChatMessageList) {
-      return YES;
+      BOOL selectedMatch = NO;
+      for (WXSessionRow *row in snap.sessions) {
+        if (row.selected && sessionRowMatchesTarget(row, targetName)) {
+          selectedMatch = YES;
+          break;
+        }
+      }
+      if (selectedMatch) {
+        return YES;
+      }
+      NSString *staticHdr = headerStaticTextFromSnapshot(snap, winRect, headerBox);
+      if (staticHdr.length && headerMatches(staticHdr, targetName)) {
+        return YES;
+      }
     }
     if (attempt + 1 < maxAttempts) {
       usleep(sleepUs);
@@ -1009,8 +1051,8 @@ static NSString *ocrHeaderTitle(int wid, CGRect winRect, CGRect headerBoxPts,
 }
 
 static NSString *resolveHeaderTitle(NSString *verifyMode, pid_t pid, int wid, CGRect winRect,
-                                    CGRect headerBox, NSString *observedFallback,
-                                    NSString **methodUsedOut, NSString **errOut) {
+                                    CGRect headerBox, NSString **methodUsedOut,
+                                    NSString **errOut) {
   if ([verifyMode isEqualToString:@"ocr"]) {
     NSString *ocrErr = nil;
     NSString *obs = ocrHeaderTitle(wid, winRect, headerBox, &ocrErr);
@@ -1021,7 +1063,7 @@ static NSString *resolveHeaderTitle(NSString *verifyMode, pid_t pid, int wid, CG
 
   if ([verifyMode isEqualToString:@"ax"]) {
     NSString *axErr = nil;
-    NSString *obs = axHeaderTitleWithContext(pid, winRect, headerBox, observedFallback, &axErr);
+    NSString *obs = axHeaderTitleWithContext(pid, winRect, headerBox, &axErr);
     if (methodUsedOut) *methodUsedOut = @"ax";
     if (!obs.length && errOut) *errOut = axErr ?: @"AX header lookup failed";
     return obs.length ? obs : nil;
@@ -1036,7 +1078,7 @@ static NSString *resolveHeaderTitle(NSString *verifyMode, pid_t pid, int wid, CG
   }
 
   NSString *axErr = nil;
-  NSString *axObs = axHeaderTitleWithContext(pid, winRect, headerBox, observedFallback, &axErr);
+  NSString *axObs = axHeaderTitleWithContext(pid, winRect, headerBox, &axErr);
   if (axObs.length) {
     if (methodUsedOut) *methodUsedOut = @"ax";
     return axObs;
@@ -1080,8 +1122,8 @@ typedef NS_ENUM(NSInteger, WXAXOpenStatus) {
   WXAXOpenVerifyFailed = 4,
 };
 
-static WXAXOpenStatus performAXOpen(pid_t pid, NSString *targetName, int jitterPct,
-                                    NSString **matchedTitleOut, NSString **errOut) {
+static WXAXOpenStatus performAXOpen(pid_t pid, CGRect winRect, CGRect headerBox,
+                                    NSString *targetName, int jitterPct, NSString **errOut) {
   WXAXSnapshot *snap = collectAXSnapshot(pid);
   if (!snap || snap.sessions.count == 0) {
     if (errOut) *errOut = @"no session_item_ rows in AX tree";
@@ -1135,23 +1177,32 @@ static WXAXOpenStatus performAXOpen(pid_t pid, NSString *targetName, int jitterP
     return WXAXOpenNoMatch;
   }
 
-  if (!chosen.selected) {
-    if (chosen.rect.size.width <= 0.0 || chosen.rect.size.height <= 0.0) {
-      if (errOut) *errOut = @"matched AX sidebar row has empty bounds";
+  if (chosen.rect.size.width <= 0.0 || chosen.rect.size.height <= 0.0) {
+    if (errOut) *errOut = @"matched AX sidebar row has empty bounds";
+    return WXAXOpenNoMatch;
+  }
+  CGPoint mid = CGPointMake(CGRectGetMidX(chosen.rect), CGRectGetMidY(chosen.rect));
+  if (!CGRectContainsPoint(winRect, mid)) {
+    if (errOut) {
+      *errOut = [NSString stringWithFormat:@"matched AX sidebar row is off-screen for %@",
+                                           trimmedTarget];
+    }
+    return WXAXOpenNoMatch;
+  }
+
+  BOOL alreadyActive = chosen.selected &&
+                       waitForChatSelection(pid, winRect, headerBox, trimmedTarget, 1, 0);
+  if (!alreadyActive) {
+    clickAtJitter(mid.x, mid.y, 3.0, jitterPct);
+    sleepJitter(350000, jitterPct);
+    if (!waitForChatSelection(pid, winRect, headerBox, trimmedTarget, 8, 150000)) {
+      if (errOut) {
+        *errOut = @"AX chat selection did not verify chat_message_list and selected state";
+      }
       return WXAXOpenVerifyFailed;
     }
-    clickAtJitter(CGRectGetMidX(chosen.rect), CGRectGetMidY(chosen.rect), 3.0, jitterPct);
-    sleepJitter(350000, jitterPct);
   }
 
-  if (!waitForChatMessageList(pid, 8, 150000)) {
-    if (errOut) *errOut = @"AXList chat_message_list did not appear after selecting chat";
-    return WXAXOpenVerifyFailed;
-  }
-
-  if (matchedTitleOut) {
-    *matchedTitleOut = chosen.firstLine.length ? chosen.firstLine : chosen.idSuffix;
-  }
   return WXAXOpenMatched;
 }
 
@@ -1219,7 +1270,30 @@ static BOOL validateAttachmentPaths(NSArray<NSString *> *paths, NSString **errOu
   return YES;
 }
 
+static NSString *sanitizeStageBasename(NSString *rawPath, NSUInteger index,
+                                       NSMutableSet<NSString *> *usedNames) {
+  NSString *base = rawPath.lastPathComponent;
+  if (!base.length || [base isEqualToString:@"."] || [base isEqualToString:@".."]) {
+    base = [NSString stringWithFormat:@"attachment_%lu", (unsigned long)index];
+  }
+  if ([base hasPrefix:@"."]) {
+    base = [@"f_" stringByAppendingString:base];
+  }
+  NSString *candidate = base;
+  NSUInteger counter = 2;
+  while ([usedNames containsObject:candidate]) {
+    candidate = [NSString stringWithFormat:@"%lu_%@", (unsigned long)counter, base];
+    counter += 1;
+  }
+  [usedNames addObject:candidate];
+  return candidate;
+}
+
 static NSString *stageAttachmentsToTempDir(NSArray<NSString *> *paths, NSString **errOut) {
+  if (paths.count == 0 || paths.count > kMaxAttachments) {
+    if (errOut) *errOut = @"attachment count out of range during staging";
+    return nil;
+  }
   NSString *tmpl = [NSTemporaryDirectory() stringByAppendingPathComponent:@"wxsend-stage-XXXXXX"];
   char *buf = strdup(tmpl.fileSystemRepresentation);
   if (!buf) {
@@ -1233,34 +1307,142 @@ static NSString *stageAttachmentsToTempDir(NSArray<NSString *> *paths, NSString 
     free(buf);
     return nil;
   }
-  (void)chmod(buf, 0700);
-  NSFileManager *fm = [NSFileManager defaultManager];
-  NSString *stageDir = [fm stringWithFileSystemRepresentation:buf length:strlen(buf)];
-  free(buf);
-  if (!stageDir) {
-    if (errOut) *errOut = @"failed to build staging directory path";
+  if (chmod(buf, 0700) != 0) {
+    if (errOut) {
+      *errOut = [NSString stringWithFormat:@"chmod on staging directory failed: %s",
+                                           strerror(errno)];
+    }
+    (void)rmdir(buf);
+    free(buf);
     return nil;
   }
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *stageDir = [fm stringWithFileSystemRepresentation:buf length:strlen(buf)];
+  if (!stageDir) {
+    if (errOut) *errOut = @"failed to build staging directory path";
+    (void)rmdir(buf);
+    free(buf);
+    return nil;
+  }
+  free(buf);
 
   NSMutableSet<NSString *> *usedNames = [NSMutableSet set];
+  unsigned long long totalBytes = 0;
   NSUInteger idx = 1;
-  for (NSString *srcPath in paths) {
-    NSString *base = srcPath.lastPathComponent;
-    if (!base.length || [base isEqualToString:@"."] || [base isEqualToString:@".."]) {
-      base = [NSString stringWithFormat:@"attachment_%lu", (unsigned long)idx];
-    }
-    NSString *dstName = base;
-    if ([usedNames containsObject:dstName]) {
-      dstName = [NSString stringWithFormat:@"%lu_%@", (unsigned long)idx, base];
-    }
-    [usedNames addObject:dstName];
 
+  for (NSString *srcPath in paths) {
+    NSString *dstName = sanitizeStageBasename(srcPath, idx, usedNames);
     NSString *dstPath = [stageDir stringByAppendingPathComponent:dstName];
-    NSError *cpErr = nil;
-    if (![fm copyItemAtPath:srcPath toPath:dstPath error:&cpErr]) {
+
+    int srcFd = open(srcPath.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (srcFd < 0) {
       if (errOut) {
-        *errOut = [NSString stringWithFormat:@"failed to stage attachment %@: %@",
-                                             srcPath, cpErr.localizedDescription ?: @"copy error"];
+        *errOut = [NSString stringWithFormat:@"failed to open attachment %@: %s",
+                                             srcPath, strerror(errno)];
+      }
+      [fm removeItemAtPath:stageDir error:nil];
+      return nil;
+    }
+
+    struct stat st;
+    if (fstat(srcFd, &st) != 0) {
+      if (errOut) {
+        *errOut = [NSString stringWithFormat:@"fstat failed on attachment %@: %s",
+                                             srcPath, strerror(errno)];
+      }
+      close(srcFd);
+      [fm removeItemAtPath:stageDir error:nil];
+      return nil;
+    }
+    if (!S_ISREG(st.st_mode)) {
+      if (errOut) {
+        *errOut = [NSString stringWithFormat:@"non-regular attachment rejected during stage: %@",
+                                             srcPath];
+      }
+      close(srcFd);
+      [fm removeItemAtPath:stageDir error:nil];
+      return nil;
+    }
+    if (st.st_size <= 0) {
+      if (errOut) {
+        *errOut = [NSString stringWithFormat:@"empty attachment rejected during stage: %@",
+                                             srcPath];
+      }
+      close(srcFd);
+      [fm removeItemAtPath:stageDir error:nil];
+      return nil;
+    }
+    unsigned long long declaredSz = (unsigned long long)st.st_size;
+    if (declaredSz > kMaxAttachmentsBytes || totalBytes > kMaxAttachmentsBytes - declaredSz) {
+      if (errOut) {
+        *errOut = [NSString stringWithFormat:@"attachments exceed 100 MiB total limit (%llu bytes)",
+                                             kMaxAttachmentsBytes];
+      }
+      close(srcFd);
+      [fm removeItemAtPath:stageDir error:nil];
+      return nil;
+    }
+
+    int dstFd = open(dstPath.fileSystemRepresentation,
+                     O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (dstFd < 0) {
+      if (errOut) {
+        *errOut = [NSString stringWithFormat:@"failed to create staged file %@: %s",
+                                             dstPath, strerror(errno)];
+      }
+      close(srcFd);
+      [fm removeItemAtPath:stageDir error:nil];
+      return nil;
+    }
+    (void)fchmod(dstFd, 0600);
+
+    uint8_t copyBuf[65536];
+    unsigned long long copiedThisFile = 0;
+    BOOL copyFailed = NO;
+    for (;;) {
+      ssize_t nread = read(srcFd, copyBuf, sizeof(copyBuf));
+      if (nread == 0) break;
+      if (nread < 0) {
+        if (errno == EINTR) continue;
+        if (errOut) {
+          *errOut = [NSString stringWithFormat:@"read failed staging %@: %s",
+                                               srcPath, strerror(errno)];
+        }
+        copyFailed = YES;
+        break;
+      }
+      if ((unsigned long long)nread > kMaxAttachmentsBytes - totalBytes) {
+        if (errOut) {
+          *errOut = [NSString stringWithFormat:@"attachments exceed 100 MiB total limit (%llu bytes)",
+                                               kMaxAttachmentsBytes];
+        }
+        copyFailed = YES;
+        break;
+      }
+      ssize_t off = 0;
+      while (off < nread) {
+        ssize_t nwritten = write(dstFd, copyBuf + off, (size_t)(nread - off));
+        if (nwritten < 0) {
+          if (errno == EINTR) continue;
+          if (errOut) {
+            *errOut = [NSString stringWithFormat:@"write failed staging %@: %s",
+                                                 dstPath, strerror(errno)];
+          }
+          copyFailed = YES;
+          break;
+        }
+        off += nwritten;
+      }
+      if (copyFailed) break;
+      copiedThisFile += (unsigned long long)nread;
+      totalBytes += (unsigned long long)nread;
+    }
+
+    close(dstFd);
+    close(srcFd);
+    if (copyFailed || copiedThisFile == 0) {
+      if (!copyFailed && errOut) {
+        *errOut = [NSString stringWithFormat:@"empty file read while staging %@", srcPath];
       }
       [fm removeItemAtPath:stageDir error:nil];
       return nil;
@@ -1315,8 +1497,33 @@ static BOOL waitForOpenPanel(pid_t pid, int maxAttempts, useconds_t sleepUs, CGR
   return NO;
 }
 
+static BOOL isOpenPanelOpen(pid_t pid) {
+  WXAXSnapshot *snap = collectAXSnapshot(pid);
+  return snap && (snap.hasOpenPanel || snap.openPanelLists.count > 0);
+}
+
+static BOOL waitForOpenPanelClosed(pid_t pid, int maxAttempts, useconds_t sleepUs) {
+  for (int i = 0; i < maxAttempts; i++) {
+    if (!isOpenPanelOpen(pid)) {
+      return YES;
+    }
+    if (i + 1 < maxAttempts) usleep(sleepUs);
+  }
+  return NO;
+}
+
+static void dismissOpenPanelIfPresent(pid_t pid, int jitterPct) {
+  for (int i = 0; i < 2; i++) {
+    if (!isOpenPanelOpen(pid)) break;
+    postKeyCode(53, 0, jitterPct); /* Escape */
+    sleepJitter(180000, jitterPct);
+  }
+}
+
 static BOOL sendStagedAttachments(pid_t pid, CGRect r, NSArray<NSString *> *attachments,
-                                  BOOL draftOnly, int jitterPct, NSString **errOut) {
+                                  BOOL draftOnly, NSString *attachMode, NSString *submitMode,
+                                  double sendDXR, double sendDYB, int jitterPct,
+                                  NSString **errOut) {
   NSString *stageErr = nil;
   NSString *stageDir = stageAttachmentsToTempDir(attachments, &stageErr);
   if (!stageDir) {
@@ -1324,28 +1531,37 @@ static BOOL sendStagedAttachments(pid_t pid, CGRect r, NSArray<NSString *> *atta
     return NO;
   }
 
+  BOOL success = NO;
   @try {
     const char *rawAttachDX = getenv("WS_ATTACH_DX");
     const char *rawAttachDYB = getenv("WS_ATTACH_DYB");
     BOOL hasExplicitCoords = (rawAttachDX && *rawAttachDX) || (rawAttachDYB && *rawAttachDYB);
     double attachDX = envDouble("WS_ATTACH_DX", 355.0);
     double attachDYB = envDouble("WS_ATTACH_DYB", 170.0);
-    NSString *attachMode = [envString("WS_ATTACH_MODE", @"auto") lowercaseString];
 
     BOOL useClickOnly = [attachMode isEqualToString:@"click"] ||
                         ([attachMode isEqualToString:@"auto"] && hasExplicitCoords);
 
+    BOOL openPanelReady = NO;
     if (useClickOnly) {
       hoverAndClickJitter(r.origin.x + attachDX, r.origin.y + r.size.height - attachDYB,
                           2.0, jitterPct);
-      sleepJitter(550000, jitterPct);
+      openPanelReady = waitForOpenPanel(pid, 6, 150000, NULL);
     } else {
       postKeyCode(31, kCGEventFlagMaskCommand, jitterPct); /* Cmd+O */
-      if (!waitForOpenPanel(pid, 5, 120000, NULL) && [attachMode isEqualToString:@"auto"]) {
+      openPanelReady = waitForOpenPanel(pid, 6, 150000, NULL);
+      if (!openPanelReady && [attachMode isEqualToString:@"auto"]) {
         hoverAndClickJitter(r.origin.x + attachDX, r.origin.y + r.size.height - attachDYB,
                             2.0, jitterPct);
-        sleepJitter(550000, jitterPct);
+        openPanelReady = waitForOpenPanel(pid, 6, 150000, NULL);
       }
+    }
+
+    if (!openPanelReady) {
+      if (errOut) {
+        *errOut = @"attachment picker Open panel did not appear; aborting without typing";
+      }
+      return NO;
     }
 
     // Open Go to Folder inside file picker (Cmd+Shift+G) and navigate to isolated temp dir.
@@ -1358,28 +1574,40 @@ static BOOL sendStagedAttachments(pid_t pid, CGRect r, NSArray<NSString *> *atta
     postKeyCode(36, 0, jitterPct); /* Return navigates Open panel to stageDir */
     sleepJitter(550000, jitterPct);
 
-    // Focus file list in Open panel, select all staged files (Cmd+A), confirm with Return.
+    // Focus verified file list in Open panel; fail closed if absent.
     CGRect listRect = CGRectZero;
-    if (waitForOpenPanel(pid, 4, 100000, &listRect) && !CGRectIsEmpty(listRect)) {
-      clickAtJitter(CGRectGetMidX(listRect), CGRectGetMidY(listRect), 3.0, jitterPct);
-    } else {
-      clickAtJitter(r.origin.x + r.size.width * 0.5, r.origin.y + r.size.height * 0.45,
-                    3.0, jitterPct);
+    BOOL hasList = waitForOpenPanel(pid, 8, 120000, &listRect) && !CGRectIsEmpty(listRect);
+    if (!hasList) {
+      dismissOpenPanelIfPresent(pid, jitterPct);
+      if (errOut) {
+        *errOut = @"Open panel file list did not appear in AX tree; aborting attachment selection";
+      }
+      return NO;
     }
+
+    clickAtJitter(CGRectGetMidX(listRect), CGRectGetMidY(listRect), 3.0, jitterPct);
     sleepJitter(180000, jitterPct);
     postKeyCode(0, kCGEventFlagMaskCommand, jitterPct); /* Cmd+A */
     sleepJitter(180000, jitterPct);
-    postKeyCode(36, 0, jitterPct); /* Return (never click Open button) */
+    postKeyCode(36, 0, jitterPct); /* Return confirms NSOpenPanel (never click Open button) */
     sleepJitter(700000, jitterPct);
 
-    if (!draftOnly) {
-      postKeyCode(36, 0, jitterPct); /* Return sends staged attachments */
-      sleepJitter(350000, jitterPct);
+    if (!waitForOpenPanelClosed(pid, 8, 120000)) {
+      dismissOpenPanelIfPresent(pid, jitterPct);
+      if (errOut) {
+        *errOut = @"Open panel remained open after confirming selection; aborting before submit";
+      }
+      return NO;
     }
+
+    if (!draftOnly) {
+      submitMessage(r, submitMode, sendDXR, sendDYB, jitterPct);
+    }
+    success = YES;
   } @finally {
     [[NSFileManager defaultManager] removeItemAtPath:stageDir error:nil];
   }
-  return YES;
+  return success;
 }
 
 // ---------- Mutating command runner (always under GUI lock) ----------
@@ -1400,6 +1628,7 @@ static BOOL sendStagedAttachments(pid_t pid, CGRect r, NSArray<NSString *> *atta
 @property(nonatomic, copy) NSString *verifyMode;
 @property(nonatomic, copy) NSString *openMode;
 @property(nonatomic, copy) NSString *submitMode;
+@property(nonatomic, copy) NSString *attachMode;
 @property(nonatomic, assign) CGRect headerBox;
 @end
 
@@ -1492,7 +1721,8 @@ static int runMutatingCommand(WXMutatingRequest *req) {
   if (req.isSendFile) {
     focusInputArea(pid, r, inputDX, inputDYB, jitterPct);
     NSString *attachErr = nil;
-    if (!sendStagedAttachments(pid, r, req.sendFilePaths, req.draftOnly, jitterPct, &attachErr)) {
+    if (!sendStagedAttachments(pid, r, req.sendFilePaths, req.draftOnly, req.attachMode,
+                               req.submitMode, sendDXR, sendDYB, jitterPct, &attachErr)) {
       fprintf(stderr, "%s\n", (attachErr ?: @"failed to send attachments").UTF8String);
       return 6;
     }
@@ -1504,7 +1734,6 @@ static int runMutatingCommand(WXMutatingRequest *req) {
   // open or json
   NSString *targetDisplayName = req.isOpen ? req.arg2 : req.jsonName;
   BOOL usedSearchOpen = NO;
-  NSString *axObservedName = nil;
 
   if (![req.openMode isEqualToString:@"current"]) {
     if ([req.openMode isEqualToString:@"search"]) {
@@ -1514,14 +1743,14 @@ static int runMutatingCommand(WXMutatingRequest *req) {
       // ax or auto
       NSString *axOpenErr = nil;
       WXAXOpenStatus axStatus =
-          performAXOpen(pid, targetDisplayName, jitterPct, &axObservedName, &axOpenErr);
+          performAXOpen(pid, r, req.headerBox, targetDisplayName, jitterPct, &axOpenErr);
       if (axStatus == WXAXOpenMatched) {
         usedSearchOpen = NO;
       } else if (axStatus == WXAXOpenAmbiguous || axStatus == WXAXOpenVerifyFailed) {
         return failCommand(req.jsonMode, 6, req.jsonTarget,
                            axOpenErr ?: @"AX chat selection failed");
       } else {
-        // No rows or no match
+        // No rows or no match (including off-screen row)
         if ([req.openMode isEqualToString:@"ax"]) {
           return failCommand(req.jsonMode, 6, req.jsonTarget,
                              axOpenErr ?: @"AX chat not found");
@@ -1536,7 +1765,7 @@ static int runMutatingCommand(WXMutatingRequest *req) {
   if (![req.verifyMode isEqualToString:@"off"]) {
     NSString *hdrErr = nil;
     NSString *observed = resolveHeaderTitle(req.verifyMode, pid, wid, r, req.headerBox,
-                                            axObservedName, &verifyMethod, &hdrErr);
+                                            &verifyMethod, &hdrErr);
     if (!observed.length) {
       if (usedSearchOpen) {
         postKeyCode(53, 0, jitterPct); /* Esc clears lingering search overlay */
@@ -1571,7 +1800,8 @@ static int runMutatingCommand(WXMutatingRequest *req) {
 
   if (req.jsonAttachments.count > 0) {
     NSString *attachErr = nil;
-    if (!sendStagedAttachments(pid, r, req.jsonAttachments, req.draftOnly, jitterPct, &attachErr)) {
+    if (!sendStagedAttachments(pid, r, req.jsonAttachments, req.draftOnly, req.attachMode,
+                               req.submitMode, sendDXR, sendDYB, jitterPct, &attachErr)) {
       return failJsonAndStderr(6, req.jsonTarget, attachErr ?: @"attachment send failed");
     }
   } else if (!req.draftOnly) {
@@ -1748,6 +1978,7 @@ int main(int argc, char **argv) {
     NSString *verifyMode = [envString("WS_VERIFY_TARGET", @"auto") lowercaseString];
     NSString *openMode = [envString("WS_OPEN_MODE", @"auto") lowercaseString];
     NSString *submitMode = [envString("WS_SUBMIT_MODE", @"return") lowercaseString];
+    NSString *attachMode = [envString("WS_ATTACH_MODE", @"auto") lowercaseString];
 
     if (!([verifyMode isEqualToString:@"auto"] || [verifyMode isEqualToString:@"ocr"] ||
           [verifyMode isEqualToString:@"ax"] || [verifyMode isEqualToString:@"off"])) {
@@ -1767,6 +1998,13 @@ int main(int argc, char **argv) {
       NSString *msg = [NSString
           stringWithFormat:@"invalid WS_SUBMIT_MODE: %@ (expected return or click)",
                            submitMode];
+      return failCommand(jsonMode, 2, jsonTarget, msg);
+    }
+    if (!([attachMode isEqualToString:@"auto"] || [attachMode isEqualToString:@"cmdo"] ||
+          [attachMode isEqualToString:@"click"])) {
+      NSString *msg = [NSString
+          stringWithFormat:@"invalid WS_ATTACH_MODE: %@ (expected auto, cmdo, or click)",
+                           attachMode];
       return failCommand(jsonMode, 2, jsonTarget, msg);
     }
 
@@ -1821,7 +2059,7 @@ int main(int argc, char **argv) {
         NSString *methodUsed = @"ocr";
         NSString *hdrErr = nil;
         NSString *observed = resolveHeaderTitle(verifyMode, pid, wid, r, headerBox,
-                                                nil, &methodUsed, &hdrErr);
+                                                &methodUsed, &hdrErr);
         if (!observed.length) {
           fprintf(stderr, "%s\n", (hdrErr ?: @"header inspection failed").UTF8String);
           return ([verifyMode isEqualToString:@"ax"] && !AXIsProcessTrusted()) ? 5 : 6;
@@ -1839,7 +2077,7 @@ int main(int argc, char **argv) {
         NSString *methodUsed = @"ocr";
         NSString *hdrErr = nil;
         NSString *observed = resolveHeaderTitle(verifyMode, pid, wid, r, headerBox,
-                                                nil, &methodUsed, &hdrErr);
+                                                &methodUsed, &hdrErr);
         if (!observed.length) {
           fprintf(stderr, "%s\n", (hdrErr ?: @"header verification failed").UTF8String);
           return ([verifyMode isEqualToString:@"ax"] && !AXIsProcessTrusted()) ? 5 : 6;
@@ -1878,6 +2116,7 @@ int main(int argc, char **argv) {
     req.verifyMode = verifyMode;
     req.openMode = openMode;
     req.submitMode = submitMode;
+    req.attachMode = attachMode;
     req.headerBox = headerBox;
 
     int rc = runMutatingCommand(req);

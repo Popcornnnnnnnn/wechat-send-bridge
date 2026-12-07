@@ -42,6 +42,7 @@ def _atomic_write_json(directory: Path, filename: str, payload: Dict[str, Any]) 
     raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
     fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    closed = False
     try:
         os.fchmod(fd, 0o600)
         view = memoryview(raw)
@@ -52,16 +53,18 @@ def _atomic_write_json(directory: Path, filename: str, payload: Dict[str, Any]) 
                 raise OSError("short write while writing outbox JSON")
             written += n
         os.fsync(fd)
-    except Exception:
         os.close(fd)
+        closed = True
+        os.replace(tmp_path, target)
+        os.chmod(target, 0o600)
+    except Exception:
+        if not closed:
+            os.close(fd)
         try:
             os.unlink(tmp_path)
         except OSError:
             pass
         raise
-    os.close(fd)
-    os.replace(tmp_path, target)
-    os.chmod(target, 0o600)
     return target
 
 
@@ -89,6 +92,8 @@ def _validate_attachments(attachments: Optional[Sequence[str]]) -> List[str]:
             raise ValueError(f"symlink attachment rejected: {item}")
         if stat.S_ISDIR(st.st_mode) or not stat.S_ISREG(st.st_mode):
             raise ValueError(f"attachment is not a regular file: {item}")
+        if st.st_size <= 0:
+            raise ValueError(f"empty file attachment rejected: {item}")
         if st.st_size > MAX_ATTACHMENTS_BYTES or total_bytes + st.st_size > MAX_ATTACHMENTS_BYTES:
             raise ValueError(f"attachments exceed {MAX_ATTACHMENTS_BYTES} bytes total limit")
         total_bytes += st.st_size
@@ -136,6 +141,8 @@ def _run_wxsend_json(
         payload["idempotency_key"] = item["id"]
     if item.get("attachments"):
         payload["attachments"] = item["attachments"]
+    if item.get("mode") in ("send", "stage"):
+        payload["mode"] = item["mode"]
     if item.get("draft_only"):
         payload["draft_only"] = True
     if isinstance(item.get("metadata"), dict) and item["metadata"]:
@@ -278,14 +285,32 @@ class OutboxQueue:
         _atomic_write_json(self.queue_dir, f"{item_id}.json", record)
         return record
 
+    def _scan_queue(self) -> Tuple[List[Dict[str, Any]], int]:
+        """Read valid queue dicts while tolerating vanished or malformed files."""
+        items: List[Dict[str, Any]] = []
+        malformed = 0
+        for path in _list_json_files(self.queue_dir):
+            try:
+                raw_text = path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                continue
+            except OSError:
+                malformed += 1
+                continue
+            try:
+                data = json.loads(raw_text)
+            except (json.JSONDecodeError, ValueError):
+                malformed += 1
+                continue
+            if not isinstance(data, dict):
+                malformed += 1
+                continue
+            items.append(data)
+        return items, malformed
+
     def list_queue(self) -> List[Dict[str, Any]]:
         """Return queued items in FIFO filename order."""
-        items: List[Dict[str, Any]] = []
-        for path in _list_json_files(self.queue_dir):
-            with path.open("r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            if isinstance(data, dict):
-                items.append(data)
+        items, _ = self._scan_queue()
         return items
 
     def status(self) -> Dict[str, Any]:
@@ -293,24 +318,29 @@ class OutboxQueue:
         locked = False
         if self.lock_path.exists():
             probe_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-            probe_fd = os.open(self.lock_path, probe_flags)
             try:
+                probe_fd = os.open(self.lock_path, probe_flags)
+            except FileNotFoundError:
+                probe_fd = -1
+            if probe_fd >= 0:
                 try:
-                    fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError as exc:
-                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
-                        locked = True
+                    try:
+                        fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError as exc:
+                        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                            locked = True
+                        else:
+                            raise
                     else:
-                        raise
-                else:
-                    fcntl.flock(probe_fd, fcntl.LOCK_UN)
-            finally:
-                os.close(probe_fd)
+                        fcntl.flock(probe_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(probe_fd)
 
-        queued_items = self.list_queue()
+        queued_items, malformed_count = self._scan_queue()
         return {
             "base_dir": str(self.base_dir),
             "queued": len(queued_items),
+            "malformed": malformed_count,
             "archived": len(_list_json_files(self.archive_dir)),
             "failed": len(_list_json_files(self.failed_dir)),
             "locked": locked,
@@ -323,13 +353,16 @@ class OutboxQueue:
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
         fd = os.open(self.lock_path, flags, 0o600)
-        os.fchmod(fd, 0o600)
         try:
+            os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             os.close(fd)
             if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
                 raise OutboxLockError(f"outbox drain lock busy: {self.lock_path}") from exc
+            raise
+        except Exception:
+            os.close(fd)
             raise
         return fd
 
@@ -387,7 +420,12 @@ class OutboxQueue:
                     result_obj = {"state": "failed", "detail": detail}
 
                 if ok:
-                    state = str(result_obj.get("state") or ("staged" if item.get("draft_only") else "sent"))
+                    default_state = (
+                        "staged"
+                        if (item.get("draft_only") or item.get("mode") == "stage")
+                        else "sent"
+                    )
+                    state = str(result_obj.get("state") or default_state)
                     archived_record = dict(item)
                     archived_record["status"] = state
                     archived_record["processed_at"] = time.time()
@@ -506,6 +544,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(str(exc), file=sys.stderr)
             print(json.dumps({"state": "locked", "detail": str(exc)}, ensure_ascii=False))
             return 8
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         print(json.dumps(summary, ensure_ascii=False))
         return 0
 

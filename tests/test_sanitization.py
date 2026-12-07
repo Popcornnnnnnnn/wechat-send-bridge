@@ -35,7 +35,7 @@ class TestSanitization(unittest.TestCase):
             for name in files:
                 path = Path(root) / name
                 rel = path.relative_to(REPO_ROOT)
-                if rel.as_posix() == "wxsend":
+                if rel.as_posix() in ("wxsend", ".git"):
                     continue
                 if path.suffix in (".sqlite", ".sqlite-wal", ".sqlite-shm", ".pyc"):
                     continue

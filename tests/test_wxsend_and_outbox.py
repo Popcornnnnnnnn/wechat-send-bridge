@@ -84,10 +84,15 @@ class TestOutboxQueue(unittest.TestCase):
 
             real_file = Path(tmp) / "real.txt"
             real_file.write_text("payload", encoding="utf-8")
+            empty_file = Path(tmp) / "empty.txt"
+            empty_file.write_bytes(b"")
             sym_file = Path(tmp) / "sym.txt"
             sym_file.symlink_to(real_file)
             sub_dir = Path(tmp) / "folder"
             sub_dir.mkdir()
+
+            with self.assertRaises(ValueError):
+                q.enqueue("filehelper", "hi", attachments=[str(empty_file)])
 
             with self.assertRaises(ValueError):
                 q.enqueue("filehelper", "hi", attachments=[str(sym_file)])
@@ -177,6 +182,64 @@ class TestOutboxQueue(unittest.TestCase):
             self.assertEqual(rest["failed"], 1)
             self.assertEqual(first["id"] in [p.stem for p in q.archive_dir.glob("*.json")], True)
             self.assertTrue((q.failed_dir / "9999999999999999-corrupt.json").exists())
+
+    def test_list_and_status_resilient_to_malformed_and_non_dict_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            q = OutboxQueue(Path(tmp) / "outbox")
+            good = q.enqueue("filehelper", "good item")
+            (q.queue_dir / "bad-syntax.json").write_text("{broken", encoding="utf-8")
+            (q.queue_dir / "bad-list.json").write_text("[1, 2, 3]", encoding="utf-8")
+            # Dangling symlink inside queue_dir triggers FileNotFoundError/OSError on read_text
+            (q.queue_dir / "dangling.json").symlink_to(Path(tmp) / "nonexistent.json")
+
+            listed = q.list_queue()
+            self.assertEqual([x["id"] for x in listed], [good["id"]])
+
+            st = q.status()
+            self.assertEqual(st["queued"], 1)
+            self.assertEqual(st["malformed"], 2)
+            self.assertEqual([x["id"] for x in st["items"]], [good["id"]])
+
+    def test_drain_honors_mode_stage_and_cli_rejects_negative_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            q = OutboxQueue(Path(tmp) / "outbox")
+            # Simulate queued record using explicit mode="stage" instead of draft_only flag.
+            item = q.enqueue("filehelper", "via mode", display_name="File Transfer")
+            item_path = q.queue_dir / f"{item['id']}.json"
+            data = json.loads(item_path.read_text("utf-8"))
+            data["mode"] = "stage"
+            item_path.write_text(json.dumps(data), encoding="utf-8")
+
+            fake_bin = Path(tmp) / "fake_wxsend_mode.py"
+            fake_bin.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "req = json.loads(sys.stdin.read())\n"
+                "assert req.get('mode') == 'stage'\n"
+                "print(json.dumps({'state': 'staged', 'target': req['target'], 'verify_method': 'ax'}))\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(0o755)
+
+            summary = q.drain(bin_path=str(fake_bin))
+            self.assertEqual(summary["succeeded"], 1)
+            archived = json.loads((q.archive_dir / f"{item['id']}.json").read_text("utf-8"))
+            self.assertEqual(archived["status"], "staged")
+
+            bad_limit = subprocess.run(
+                [
+                    sys.executable,
+                    str(OUTBOX_SCRIPT),
+                    "--base-dir",
+                    str(q.base_dir),
+                    "drain",
+                    "--limit",
+                    "-1",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(bad_limit.returncode, 2)
 
     def test_drain_via_wxsend_binary_contract_and_flock_contention(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -297,7 +360,7 @@ class TestWxsendCLIValidation(unittest.TestCase):
             lock_path = str(Path(tmp) / "gui.lock")
             base_env = {"WS_GUI_LOCK_PATH": lock_path, "WS_GUI_LOCK_TIMEOUT_SEC": "0.1"}
 
-            for env_key in ("WS_VERIFY_TARGET", "WS_OPEN_MODE", "WS_SUBMIT_MODE"):
+            for env_key in ("WS_VERIFY_TARGET", "WS_OPEN_MODE", "WS_SUBMIT_MODE", "WS_ATTACH_MODE"):
                 proc = _run_wxsend(
                     ["bounds"],
                     env_overrides={**base_env, env_key: "invalid_value"},
@@ -398,6 +461,30 @@ class TestWxsendCLIValidation(unittest.TestCase):
                 )
                 self.assertEqual(valid_blocked.returncode, 8)
                 self.assertEqual(json.loads(valid_blocked.stdout.strip())["exit_code"], 8)
+
+                # Multi-collision basenames + dotfile pass pre-lock validation cleanly.
+                for sub in ("a", "b", "c"):
+                    (Path(tmp) / sub).mkdir()
+                col1 = Path(tmp) / "a" / "2_note.txt"
+                col2 = Path(tmp) / "b" / "note.txt"
+                col3 = Path(tmp) / "c" / "note.txt"
+                dotfile = Path(tmp) / ".hidden"
+                for p, content in ((col1, "1"), (col2, "2"), (col3, "3"), (dotfile, "4")):
+                    p.write_text(content, encoding="utf-8")
+
+                q = OutboxQueue(Path(tmp) / "collision-outbox")
+                queued = q.enqueue(
+                    "filehelper",
+                    "",
+                    attachments=[str(col1), str(col2), str(col3), str(dotfile)],
+                )
+                self.assertEqual(len(queued["attachments"]), 4)
+
+                col_proc = _run_wxsend(
+                    ["send-file", str(col1), str(col2), str(col3), str(dotfile)],
+                    env_overrides=lock_env,
+                )
+                self.assertEqual(col_proc.returncode, 8, msg=col_proc.stderr)
             finally:
                 fcntl.flock(held_fd, fcntl.LOCK_UN)
                 os.close(held_fd)
