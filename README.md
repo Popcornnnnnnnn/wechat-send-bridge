@@ -22,6 +22,7 @@
 > 如果你需要进程内 Hook 的那条路线，那是**第三方 GPL 项目**
 > [wechat_chatter](https://github.com/yincongcyincong/wechat_chatter) 的工作，
 > 请直接使用上游，并自行评估风险。本仓库不 vendor 它的代码或偏移表。
+> 为什么不收录、以及对上游的修改该怎么回馈，见 [docs/DESIGN.md](docs/DESIGN.md)。
 
 ## 安装
 
@@ -47,7 +48,12 @@ SELF_WXID=wxid_you ONEBOT_SEND_API=http://127.0.0.1:58080/send_private_msg \
 # 打开 http://127.0.0.1:36060/
 ```
 
-完整契约见 [docs/TRANSPORT.md](docs/TRANSPORT.md)。
+## 文档
+
+- [docs/DESIGN.md](docs/DESIGN.md) — 读写两侧的边界、为什么不含注入版、上游 GPL 归属与贡献方式
+- [docs/TRANSPORT.md](docs/TRANSPORT.md) — `wxsend` 的 JSON 契约、坐标标定、已知限制
+- [docs/SANITIZATION.md](docs/SANITIZATION.md) — 发布前剥离了什么、自检命令
+- [SAFETY.md](SAFETY.md) — 风险分层与使用规则
 
 ## 安全默认值
 

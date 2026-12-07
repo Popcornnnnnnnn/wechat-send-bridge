@@ -53,3 +53,5 @@ offset is **not** published here, and its offsets are not included. Reasons:
 If you still want that route, use the upstream GPL project
 [wechat_chatter](https://github.com/yincongcyincong/wechat_chatter) directly, on a
 test account, and keep it out of this repo's dependency graph.
+See [docs/DESIGN.md](docs/DESIGN.md) for the full reasoning and for how to send
+improvements back upstream without pulling GPL code into this repo.
