@@ -6,7 +6,8 @@
     "senders": ["wxid_example", "Some Contact"],
     "contains": "",
     "reply": "Hi, I'm away right now — I'll get back to you soon.",
-    "target": ""
+    "target": "",
+    "draft_only": false
   },
   "rules": []
 }

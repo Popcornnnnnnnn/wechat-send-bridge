@@ -701,6 +701,49 @@ class TestSendGuard(unittest.TestCase):
             self.assertEqual(approved["status"], "approved")
             self.assertEqual(guard.resolve_approval(appr_id, False)["status"], "approved")
 
+    def test_dynamic_target_overrides_and_staged_counts(self) -> None:
+        clk = FakeClock()
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "guard-overrides.sqlite"
+            cfg = GuardConfig(
+                allowed_targets=(),
+                require_allowlist=True,
+                min_target_interval=0.0,
+                min_global_interval=0.0,
+                max_per_minute=2,
+                dedupe_window_seconds=300.0,
+                state_file=str(db_path),
+            )
+            with SendGuard(cfg, clock=clk, local_time_fn=time.gmtime) as guard:
+                self.assertFalse(guard.is_target_allowlisted("peer1@im.wechat"))
+                self.assertTrue(guard.is_target_allowlisted("filehelper"))
+                self.assertFalse(
+                    guard.is_target_allowlisted("filehelper", include_implicit_filehelper=False)
+                )
+                guard.allow_target("peer1@im.wechat")
+                self.assertTrue(guard.is_target_allowlisted("peer1@im.wechat"))
+
+                r1 = guard.check_and_reserve("peer1@im.wechat", "staged hello")
+                self.assertTrue(r1.allowed)
+                guard.record_outcome(r1.reservation_id, ok=True, detail="staged", staged=True)
+
+                st = guard.status()
+                self.assertEqual(st["counts"]["minute"], 1)
+                self.assertEqual(st["counts"]["staged"], 1)
+
+                # Dedupe applies uniformly to staged messages
+                dup = guard.check_and_reserve("peer1@im.wechat", "staged hello")
+                self.assertFalse(dup.allowed)
+                self.assertEqual(dup.code, "duplicate_same_target")
+
+                guard.block_target("peer1@im.wechat")
+                self.assertFalse(guard.is_target_allowlisted("peer1@im.wechat"))
+
+            with SendGuard(cfg, clock=clk, local_time_fn=time.gmtime) as reopened:
+                self.assertFalse(reopened.is_target_allowlisted("peer1@im.wechat"))
+                self.assertIn("peer1@im.wechat", reopened.status()["config"]["blocked_targets"])
+                self.assertEqual(reopened.status()["counts"]["staged"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

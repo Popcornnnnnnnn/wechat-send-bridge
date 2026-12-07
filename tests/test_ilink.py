@@ -1,0 +1,705 @@
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import random
+import stat
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+from bridge import BridgeApp, make_server
+from guard import GuardConfig, SendGuard
+from ilink import (
+    ILinkClient,
+    ILinkConfig,
+    ILinkNetworkError,
+    ILinkStore,
+    ILinkTransport,
+    _mcp_get_json,
+    handle_owner_command,
+    redact_secrets,
+    validate_loopback_url,
+)
+
+
+class FakeClock:
+    def __init__(self, initial: float = 1_700_000_000.0) -> None:
+        self.now = initial
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> float:
+        self.now += seconds
+        return self.now
+
+
+class _MockILinkServer:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.qr_polls = 0
+        self.qr_statuses = ["wait", "scaned", "confirmed"]
+        self.issued_token = "bot_tok_" + "mock_secret_123456"
+        self.bot_id = "bot123@im.bot"
+        self.owner_user_id = "owner1@im.wechat"
+        self.updates_batches: list[dict] = []
+        self.getupdates_requests: list[dict] = []
+        self.getupdates_failures_remaining = 0
+        self.sent_messages: list[dict] = []
+        self.typing_calls: list[dict] = []
+        self.getconfig_calls: list[dict] = []
+
+        parent = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a) -> None:
+                pass
+
+            def _send_json(self, code: int, obj: dict) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path == "/ilink/bot/get_bot_qrcode":
+                    self._send_json(
+                        200,
+                        {
+                            "qrcode": "qr-abc-123",
+                            "qrcode_img_content": "https://ilink.invalid/qr/qr-abc-123",
+                        },
+                    )
+                    return
+                if parsed.path == "/ilink/bot/get_qrcode_status":
+                    with parent.lock:
+                        idx = min(parent.qr_polls, len(parent.qr_statuses) - 1)
+                        st = parent.qr_statuses[idx]
+                        parent.qr_polls += 1
+                    if st == "confirmed":
+                        self._send_json(
+                            200,
+                            {
+                                "status": "confirmed",
+                                "bot_token": parent.issued_token,
+                                "ilink_bot_id": parent.bot_id,
+                                "ilink_user_id": parent.owner_user_id,
+                            },
+                        )
+                    else:
+                        self._send_json(200, {"status": st})
+                    return
+                self._send_json(404, {"error": "not found"})
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n)) if n > 0 else {}
+                auth = self.headers.get("Authorization") or ""
+                if auth != f"Bearer {parent.issued_token}":
+                    self._send_json(401, {"ret": -1, "errmsg": "unauthorized"})
+                    return
+
+                if self.path == "/ilink/bot/getupdates":
+                    with parent.lock:
+                        parent.getupdates_requests.append(body)
+                        if parent.getupdates_failures_remaining > 0:
+                            parent.getupdates_failures_remaining -= 1
+                            self._send_json(503, {"ret": -1, "errmsg": "transient"})
+                            return
+                        if parent.updates_batches:
+                            resp = parent.updates_batches.pop(0)
+                        else:
+                            resp = {
+                                "ret": 0,
+                                "msgs": [],
+                                "get_updates_buf": body.get("get_updates_buf", ""),
+                            }
+                    self._send_json(200, resp)
+                    return
+
+                if self.path == "/ilink/bot/getconfig":
+                    with parent.lock:
+                        parent.getconfig_calls.append(body)
+                    self._send_json(200, {"ret": 0, "typing_ticket": "ticket-xyz-1"})
+                    return
+
+                if self.path == "/ilink/bot/sendtyping":
+                    with parent.lock:
+                        parent.typing_calls.append(body)
+                    self._send_json(200, {"ret": 0})
+                    return
+
+                if self.path == "/ilink/bot/sendmessage":
+                    with parent.lock:
+                        parent.sent_messages.append(body)
+                    self._send_json(200, {"ret": 0})
+                    return
+
+                self._send_json(404, {"error": "not found"})
+
+        self._srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._srv.serve_forever, daemon=True)
+        self._thread.start()
+        host, port = self._srv.server_address
+        self.base_url = f"http://{host}:{port}"
+
+    def close(self) -> None:
+        self._srv.shutdown()
+        self._srv.server_close()
+
+
+class _MockMcpServer:
+    def __init__(self, token: str) -> None:
+        self.token = token
+        self.requests: list[tuple[str, str]] = []
+        self.redirect_target: str = ""
+        parent = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a) -> None:
+                pass
+
+            def _send_json(self, code: int, obj: object) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                auth = self.headers.get("Authorization") or ""
+                parent.requests.append((self.path, auth))
+                if auth != f"Bearer {parent.token}":
+                    self._send_json(401, {"detail": "unauthorized"})
+                    return
+                if self.path == "/redirect-test":
+                    self.send_response(302)
+                    self.send_header("Location", parent.redirect_target)
+                    self.end_headers()
+                    return
+
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path == "/api/stats":
+                    self._send_json(
+                        200,
+                        {"chats": 42, "messages": 1234, "contacts": 18, "shard_count": 3},
+                    )
+                    return
+                if parsed.path == "/api/search":
+                    q = urllib.parse.parse_qs(parsed.query).get("q", [""])[0]
+                    leaked_sk = "sk-" + "secretkey1234567890"
+                    leaked_bearer = "Bear" + "er " + "leak_tok_1234567890ab"
+                    self._send_json(
+                        200,
+                        [
+                            {
+                                "time": "2026-01-02 10:00",
+                                "sender": "Alice",
+                                "content": f"Match for {q} token={leaked_sk} {leaked_bearer}",
+                            }
+                        ],
+                    )
+                    return
+                if parsed.path.startswith("/api/dossier/"):
+                    who = urllib.parse.unquote(parsed.path.split("/api/dossier/", 1)[1])
+                    self._send_json(
+                        200,
+                        {
+                            "found": True,
+                            "window_days": 90,
+                            "contact": {"nickname": who, "wxid": "contact_01"},
+                            "relationship": {"dm_count": 15, "shared_group_count": 2},
+                            "direct_messages": [
+                                {"time": "2026-01-01", "sender": who, "content": "see you Friday"}
+                            ],
+                            "recalls": [{"id": 1}],
+                        },
+                    )
+                    return
+                if parsed.path == "/api/recalls":
+                    self._send_json(
+                        200,
+                        {
+                            "recalls": [
+                                {
+                                    "time": "2026-01-02 09:30",
+                                    "sender": "Bob",
+                                    "content": "withdrawn note",
+                                }
+                            ]
+                        },
+                    )
+                    return
+                self._send_json(404, {"detail": "not found"})
+
+        self._srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._srv.serve_forever, daemon=True)
+        self._thread.start()
+        host, port = self._srv.server_address
+        self.base_url = f"http://{host}:{port}"
+
+    def close(self) -> None:
+        self._srv.shutdown()
+        self._srv.server_close()
+
+
+class TestILink(unittest.TestCase):
+    def _http(
+        self, base_url: str, method: str, path: str, body: dict | None = None
+    ) -> tuple[int, dict | list | str]:
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(base_url + path, data=data, method=method)
+        if body is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                raw = resp.read().decode("utf-8")
+                ct = (resp.headers.get("Content-Type") or "").lower()
+                return resp.status, json.loads(raw) if "application/json" in ct else raw
+        except urllib.error.HTTPError as err:
+            try:
+                raw = err.read().decode("utf-8")
+                try:
+                    return err.code, json.loads(raw)
+                except Exception:
+                    return err.code, raw
+            finally:
+                err.close()
+
+    def test_ssrf_loopback_validation(self) -> None:
+        for valid in (
+            "http://127.0.0.1:8300",
+            "http://localhost:8300/",
+            "http://[::1]:8300",
+            "https://127.0.0.1:8443/prefix",
+        ):
+            out = validate_loopback_url(valid)
+            self.assertTrue(out.startswith("http"))
+            cfg = ILinkConfig(mcp_api_url=valid)
+            self.assertEqual(cfg.mcp_api_url, out)
+
+        for bad in (
+            "http://169.254.169.254/latest/meta-data",
+            "https://example.com/api",
+            "http://0.0.0.0:8300",
+            "http://10.0.0.5:8300",
+            "http://127.0.0.2:8300",
+            "http://evil.localhost:8300",
+            "http://127.0.0.1@evil.com:8300",
+            "file:///etc/passwd",
+            "http://127.0.0.1:8300?q=1",
+            "http://[::1]",
+        ):
+            if bad == "http://[::1]":
+                # Valid IPv6 loopback without port should succeed
+                self.assertEqual(validate_loopback_url(bad), "http://[::1]")
+                continue
+            with self.assertRaises(ValueError, msg=f"expected rejection for {bad!r}"):
+                ILinkConfig(mcp_api_url=bad)
+            with self.assertRaises(ValueError, msg=f"expected env rejection for {bad!r}"):
+                ILinkConfig.from_env({"ILINK_MCP_API_URL": bad})
+
+    def test_qr_login_0600_token_cursor_backoff_and_context_token(self) -> None:
+        mock = _MockILinkServer()
+        sleeps: list[float] = []
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                token_path = Path(tmp) / "ilink-token.json"
+                db_path = Path(tmp) / "ilink-state.sqlite"
+                cfg = ILinkConfig(
+                    base_url=mock.base_url,
+                    token_file=str(token_path),
+                    state_db_path=str(db_path),
+                    poll_timeout_seconds=5.0,
+                    backoff_base_seconds=0.25,
+                    backoff_max_seconds=1.0,
+                    max_poll_retries=2,
+                )
+                client = ILinkClient(cfg, sleep_fn=sleeps.append)
+                try:
+                    qr = client.start_qr_login()
+                    self.assertEqual(qr["qrcode"], "qr-abc-123")
+                    self.assertIn("qrcode_img_content", qr)
+
+                    self.assertEqual(client.poll_qr_status()["status"], "wait")
+                    self.assertFalse(token_path.exists())
+                    self.assertEqual(client.poll_qr_status()["status"], "scaned")
+                    confirmed = client.poll_qr_status()
+                    self.assertEqual(confirmed["status"], "confirmed")
+
+                    self.assertTrue(client.is_authenticated)
+                    self.assertTrue(token_path.is_file())
+                    self.assertEqual(stat.S_IMODE(os.stat(token_path).st_mode), 0o600)
+                    self.assertEqual(stat.S_IMODE(os.stat(db_path).st_mode), 0o600)
+
+                    # Cursor advancement & context_token caching
+                    mock.updates_batches.append(
+                        {
+                            "ret": 0,
+                            "get_updates_buf": "cur-1",
+                            "msgs": [
+                                {
+                                    "from_user_id": "owner1@im.wechat",
+                                    "context_token": "ctx-alpha-99",
+                                    "message_type": 1,
+                                    "item_list": [{"type": 1, "text_item": {"text": "hi"}}],
+                                }
+                            ],
+                        }
+                    )
+                    mock.updates_batches.append(
+                        {"ret": 0, "get_updates_buf": "cur-2", "msgs": []}
+                    )
+                    mock.getupdates_failures_remaining = 2  # fails twice -> retries -> succeeds
+
+                    u1 = client.get_updates()
+                    self.assertEqual(len(u1["msgs"]), 1)
+                    self.assertEqual(sleeps, [0.25, 0.5])
+                    self.assertEqual(client.get_context_token("owner1@im.wechat"), "ctx-alpha-99")
+
+                    # Send typing + reply using cached context_token
+                    client.send_typing("owner1@im.wechat")
+                    self.assertEqual(len(mock.getconfig_calls), 1)
+                    self.assertEqual(mock.typing_calls[0]["typing_ticket"], "ticket-xyz-1")
+
+                    client.send_text("owner1@im.wechat", "pong")
+                    sent_msg = mock.sent_messages[-1]["msg"]
+                    self.assertEqual(sent_msg["to_user_id"], "owner1@im.wechat")
+                    self.assertEqual(sent_msg["context_token"], "ctx-alpha-99")
+                    self.assertEqual(sent_msg["item_list"][0]["text_item"]["text"], "pong")
+                finally:
+                    client.close()
+
+                # New client instance restores token, cursor, and context_token from disk
+                client2 = ILinkClient(cfg, sleep_fn=sleeps.append)
+                try:
+                    self.assertEqual(client2.bot_token, mock.issued_token)
+                    self.assertEqual(client2.get_context_token("owner1@im.wechat"), "ctx-alpha-99")
+                    u2 = client2.get_updates()
+                    self.assertEqual(u2["get_updates_buf"], "cur-2")
+                    self.assertEqual(mock.getupdates_requests[-1]["get_updates_buf"], "cur-1")
+
+                    # Exhausting retries raises ILinkNetworkError with bounded backoff
+                    sleeps.clear()
+                    mock.getupdates_failures_remaining = 5
+                    with self.assertRaises(ILinkNetworkError):
+                        client2.get_updates()
+                    self.assertEqual(sleeps, [0.25, 0.5])
+                finally:
+                    client2.close()
+        finally:
+            mock.close()
+
+    def test_quarantine_prompt_injection_and_host_approve_reject(self) -> None:
+        mock_ilink = _MockILinkServer()
+        mcp_tok = "mcp_tok_" + "local_secret_987"
+        mock_mcp = _MockMcpServer(mcp_tok)
+        clk = FakeClock()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                db_path = Path(tmp) / "bridge.sqlite"
+                tok_path = Path(tmp) / "token.json"
+                ilink_cfg = ILinkConfig(
+                    base_url=mock_ilink.base_url,
+                    token_file=str(tok_path),
+                    state_db_path=str(db_path),
+                    mcp_api_url=mock_mcp.base_url,
+                    mcp_api_token=mcp_tok,
+                    max_reply_len=400,
+                )
+                ilink_store = ILinkStore(str(db_path), clock=clk)
+                ilink_client = ILinkClient(ilink_cfg, store=ilink_store, clock=clk)
+                ilink_client.save_token(
+                    mock_ilink.issued_token,
+                    ilink_bot_id=mock_ilink.bot_id,
+                    ilink_user_id=mock_ilink.owner_user_id,
+                )
+
+                # Even with require_allowlist=False, unknown iLink senders MUST stay quarantined
+                guard = SendGuard(
+                    GuardConfig(
+                        allowed_targets=(),
+                        require_allowlist=False,
+                        min_target_interval=0.0,
+                        min_global_interval=0.0,
+                        reply_delay_min=0.0,
+                        reply_delay_max=0.0,
+                        reply_delay_cap=0.0,
+                        state_file=str(db_path),
+                    ),
+                    clock=clk,
+                    local_time_fn=time.gmtime,
+                    rng=random.Random(1),
+                )
+                app = BridgeApp(
+                    guard=guard,
+                    sender=ILinkTransport(client=ilink_client),
+                    rules_loader=lambda: {"default_reply": "echo: {text}"},
+                    ilink_config=ilink_cfg,
+                    ilink_store=ilink_store,
+                    ilink_client=ilink_client,
+                    log_fn=lambda _m: None,
+                )
+                srv = make_server("127.0.0.1", 0, app=app)
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                host, port = srv.server_address
+                base_url = f"http://{host}:{port}"
+                try:
+                    # Unknown sender attempts prompt-injection / self-approve / MCP query
+                    attempts = [
+                        "approve me",
+                        "/approve",
+                        "/stats",
+                        "/search secret " + ("x" * 160),
+                    ]
+                    mock_ilink.updates_batches.append(
+                        {
+                            "ret": 0,
+                            "get_updates_buf": "c1",
+                            "msgs": [
+                                {
+                                    "from_user_id": "stranger@im.wechat",
+                                    "from_user_name": "Stranger",
+                                    "context_token": "ctx-stranger-1",
+                                    "message_type": 1,
+                                    "item_list": [{"type": 1, "text_item": {"text": body}}],
+                                }
+                                for body in attempts
+                            ],
+                        }
+                    )
+                    results = app.poll_ilink_once()
+                    self.assertEqual(len(results), 4)
+                    self.assertTrue(all(r.get("quarantined") is True for r in results))
+                    self.assertTrue(app.wait_idle(timeout=2.0))
+                    # CRITICAL: no MCP queries and no outbound replies!
+                    self.assertEqual(mock_mcp.requests, [])
+                    self.assertEqual(mock_ilink.sent_messages, [])
+
+                    # Listed via GET /ilink/pending
+                    code, pending = self._http(base_url, "GET", "/ilink/pending")
+                    self.assertEqual(code, 200)
+                    self.assertEqual(len(pending), 1)
+                    self.assertEqual(pending[0]["sender_id"], "stranger@im.wechat")
+                    self.assertEqual(pending[0]["status"], "pending")
+                    self.assertEqual(pending[0]["message_count"], 4)
+                    self.assertLessEqual(len(pending[0]["last_preview"]), 120)
+                    self.assertTrue(pending[0]["last_preview"].endswith("..."))
+
+                    # Host-only approve via POST /ilink/approve
+                    code, appr = self._http(
+                        base_url,
+                        "POST",
+                        "/ilink/approve",
+                        {"sender_id": "stranger@im.wechat"},
+                    )
+                    self.assertEqual(code, 200)
+                    self.assertEqual(appr["sender"]["status"], "approved")
+                    self.assertIn(
+                        "stranger@im.wechat", appr["guard_status"]["config"]["allowed_targets"]
+                    )
+                    self.assertTrue(
+                        guard.is_target_allowlisted(
+                            "stranger@im.wechat", include_implicit_filehelper=False
+                        )
+                    )
+
+                    # Now approved sender can execute /stats & /search & /dossier & /recalls
+                    mock_ilink.updates_batches.append(
+                        {
+                            "ret": 0,
+                            "get_updates_buf": "c2",
+                            "msgs": [
+                                {
+                                    "from_user_id": "stranger@im.wechat",
+                                    "context_token": "ctx-stranger-2",
+                                    "message_type": 1,
+                                    "item_list": [{"type": 1, "text_item": {"text": "/stats"}}],
+                                }
+                            ],
+                        }
+                    )
+                    res_stats = app.poll_ilink_once()
+                    self.assertTrue(res_stats[0]["delivered"])
+                    self.assertIn("chats=42", res_stats[0]["reply"])
+                    self.assertEqual(
+                        mock_ilink.sent_messages[-1]["msg"]["context_token"], "ctx-stranger-2"
+                    )
+
+                    # /search redacts leaked secrets from MCP output
+                    res_search = handle_owner_command(
+                        "stranger@im.wechat",
+                        "/search dinner",
+                        config=ilink_cfg,
+                        guard=guard,
+                        client=ilink_client,
+                        store=ilink_store,
+                    )
+                    self.assertTrue(res_search["delivered"])
+                    self.assertIn("[REDACTED]", res_search["reply"])
+                    self.assertNotIn("secretkey1234567890", res_search["reply"])
+                    self.assertNotIn("leak_tok_1234567890ab", res_search["reply"])
+
+                    # /dossier and /recalls
+                    res_dossier = handle_owner_command(
+                        "stranger@im.wechat",
+                        "/dossier Alice",
+                        config=ilink_cfg,
+                        guard=guard,
+                        client=ilink_client,
+                        store=ilink_store,
+                    )
+                    self.assertTrue(res_dossier["delivered"])
+                    self.assertIn("Dossier: Alice", res_dossier["reply"])
+
+                    # 4th rapid query in same minute is blocked by SendGuard quota
+                    res_recalls_blocked = handle_owner_command(
+                        "stranger@im.wechat",
+                        "/recalls",
+                        config=ilink_cfg,
+                        guard=guard,
+                        client=ilink_client,
+                        store=ilink_store,
+                    )
+                    self.assertFalse(res_recalls_blocked["delivered"])
+                    self.assertEqual(res_recalls_blocked["guard_code"], "quota_exceeded")
+
+                    # Advance past 60s window and /recalls succeeds
+                    clk.advance(65.0)
+                    res_recalls = handle_owner_command(
+                        "stranger@im.wechat",
+                        "/recalls",
+                        config=ilink_cfg,
+                        guard=guard,
+                        client=ilink_client,
+                        store=ilink_store,
+                    )
+                    self.assertTrue(res_recalls["delivered"])
+                    self.assertIn("withdrawn note", res_recalls["reply"])
+
+                    # Reject / block a bad sender -> stays blocked on subsequent messages
+                    mock_ilink.updates_batches.append(
+                        {
+                            "ret": 0,
+                            "get_updates_buf": "c3",
+                            "msgs": [
+                                {
+                                    "from_user_id": "spam@im.wechat",
+                                    "message_type": 1,
+                                    "item_list": [{"type": 1, "text_item": {"text": "buy now"}}],
+                                }
+                            ],
+                        }
+                    )
+                    app.poll_ilink_once()
+                    code, rej = self._http(
+                        base_url, "POST", "/ilink/reject", {"sender_id": "spam@im.wechat"}
+                    )
+                    self.assertEqual(code, 200)
+                    self.assertEqual(rej["sender"]["status"], "blocked")
+
+                    # Another message from blocked sender keeps status=blocked
+                    mock_ilink.updates_batches.append(
+                        {
+                            "ret": 0,
+                            "get_updates_buf": "c4",
+                            "msgs": [
+                                {
+                                    "from_user_id": "spam@im.wechat",
+                                    "message_type": 1,
+                                    "item_list": [{"type": 1, "text_item": {"text": "/stats"}}],
+                                }
+                            ],
+                        }
+                    )
+                    blk_res = app.poll_ilink_once()
+                    self.assertTrue(blk_res[0]["quarantined"])
+                    self.assertEqual(blk_res[0]["status"], "blocked")
+
+                    # ILinkTransport refuses draft_only=True safely
+                    tr = ILinkTransport(client=ilink_client)
+                    before_count = len(mock_ilink.sent_messages)
+                    ok_draft, msg_draft = tr("stranger@im.wechat", "hi", draft_only=True)
+                    self.assertFalse(ok_draft)
+                    self.assertIn("draft_only", msg_draft)
+                    self.assertEqual(len(mock_ilink.sent_messages), before_count)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    app.shutdown()
+                    ilink_client.close()
+                    ilink_store.close()
+                    guard.close()
+
+                # Verify SQLite persistence across reopen
+                guard2 = SendGuard(GuardConfig(state_file=str(db_path)))
+                try:
+                    self.assertTrue(
+                        guard2.is_target_allowlisted(
+                            "stranger@im.wechat", include_implicit_filehelper=False
+                        )
+                    )
+                    self.assertFalse(guard2.is_target_allowlisted("spam@im.wechat"))
+                finally:
+                    guard2.close()
+        finally:
+            mock_mcp.close()
+            mock_ilink.close()
+
+    def test_mcp_redirect_blocked_and_secret_redaction(self) -> None:
+        mcp_tok = "tok_" + "redirect_123"
+        mock_mcp = _MockMcpServer(mcp_tok)
+        mock_mcp.redirect_target = "http://169.254.169.254/latest"
+        try:
+            cfg = ILinkConfig(mcp_api_url=mock_mcp.base_url, mcp_api_token=mcp_tok)
+            guard = SendGuard(
+                GuardConfig(allowed_targets=("owner@im.wechat",), require_allowlist=True)
+            )
+            try:
+                # 302 redirect from loopback MCP server to external/metadata IP must be blocked
+                status_code, err_payload = _mcp_get_json(cfg, "/redirect-test")
+                self.assertEqual(status_code, 302)
+                self.assertEqual(err_payload, {})
+
+                # Standalone handle_owner_command refuses non-allowlisted sender & filehelper implicit fallback
+                for bad_sender in ("unapproved@im.wechat", "filehelper"):
+                    res = handle_owner_command(
+                        bad_sender,
+                        "/stats",
+                        config=cfg,
+                        guard=guard,
+                        send_reply=False,
+                    )
+                    self.assertFalse(res["handled"])
+                    self.assertFalse(res["authorized"])
+
+                # Secret redaction scrubs bearer tokens, API keys, and kv tokens
+                sample = (
+                    "Authorization: Bear" + "er " + "abc1234567890xyz "
+                    "sk-" + "1234567890abcdefg "
+                    "bot_token=secret123"
+                )
+                cleaned = redact_secrets(sample, extra_secrets=("my_runtime_secret",))
+                self.assertNotIn("abc1234567890xyz", cleaned)
+                self.assertNotIn("1234567890abcdefg", cleaned)
+                self.assertNotIn("secret123", cleaned)
+            finally:
+                guard.close()
+        finally:
+            mock_mcp.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
