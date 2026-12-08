@@ -16,6 +16,7 @@ The realistic risk is therefore **behavioural**, not technical:
 - sending to the wrong chat if UI search fails to switch focus
 - running it while the account is also being used by a human (focus fights)
 - rapid-fire sends or identical broadcast messages in a short window
+- macOS WeChat `4.2+` builds actively deterring desktop GUI automation / Computer Use by enabling `NSWindowSharingNone` (hiding the window from non-system captures) and stripping AX sidebar rows, and may force-logout sessions requiring QR re-login
 
 ## Multi-layer guardrails
 
@@ -73,6 +74,8 @@ permissions when `BRIDGE_STATE_FILE` is set) reservation gate:
 | Official APIs (WeCom / webhook to yourself) | no | none (compliant) |
 | In-process hook / Frida (upstream `wechat_chatter`) | yes | medium-high |
 | Simulated protocol client (iPad/Web reverse) | no, but fake client | highest |
+
+> On macOS WeChat `4.2+` builds where both `NSWindowSharingNone` and missing AX sidebar rows are present, `wxsend` intentionally fails closed (`exit 6`) instead of sending blindly. Stay on WeChat `4.1.x` for `wxsend`, or use the official `ilink` Bot transport (`BRIDGE_TRANSPORT=ilink`).
 
 Do **not** claim "100% safe" or "绝对不封号" anywhere, in the README or in forum
 replies. Absolutes are both wrong and instantly discrediting.

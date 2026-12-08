@@ -173,6 +173,7 @@ else:
 - ✅ `ilink.py` 提供官方 iLink Bot（1:1 QR/长轮询 + 本地只读指令 `/stats` `/search` `/dossier` `/recalls` + 主机端隔离白名单锁 `/ilink/approve` `/ilink/reject`）
 - ✅ `make test` 与 `make sanitize` 覆盖核心护栏、Outbox 队列、`wxsend` 参数/锁/附件校验、HTTP 桥、iLink 适配器及脱敏检查
 - ⚠️ 风险仍以**行为风险**为主（参见 [SAFETY.md](SAFETY.md)）：UI 搜索/坐标仍受当前窗口尺寸与权限影响；窗口小于 900×600、微信不在前台、用户正在键鼠操作、AX 匹配存在同名歧义或标题校验失败时，`wxsend` 会直接拒绝发送
+- ⚠️ **WeChat 4.2+ 桌面端限制**（已在 `4.2.1.12` 实测）：新版 macOS 微信默认对主窗口开启 `NSWindowSharingNone`（非系统截屏呈空白帧或穿透露出桌面壁纸）并收紧了桌面 GUI 自动化风控（可能触发强制踢下线要求重新扫码）；在同时移除 AX 节点并开启窗口防捕获的版本上，`wxsend` 会按预期 fail-closed 拒发（`exit 6`），不建议盲发或强绕。需使用 `wxsend` 请保留 `4.1.x`（如 `4.1.12`），或改用官方 `ilink` Bot 通道（`BRIDGE_TRANSPORT=ilink`）。
 
 ## 许可
 
