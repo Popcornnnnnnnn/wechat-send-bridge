@@ -1048,5 +1048,159 @@ class TestBridgeServer(unittest.TestCase):
                 self._stop_server(srv, app, guard)
 
 
+    def test_status_exposes_transport_and_ilink_metadata(self) -> None:
+        from ilink import ILinkClient, ILinkConfig
+
+        cfg = GuardConfig(allowed_targets=("filehelper",))
+        with tempfile.TemporaryDirectory() as tmp:
+            token_path = Path(tmp) / "ilink-token.json"
+            token_path.write_text(
+                json.dumps(
+                    {
+                        "bot_token": "tok_" + "mock_secret_status",
+                        "ilink_bot_id": "bot@im.bot",
+                        "ilink_user_id": "owner@im.wechat",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(token_path, stat.S_IRUSR | stat.S_IWUSR)
+            state_db = Path(tmp) / "bridge-state.sqlite"
+            icfg = ILinkConfig(token_file=str(token_path), state_db_path=str(state_db))
+            clean_env = {
+                k: ""
+                for k in (
+                    "ILINK_TOKEN_FILE",
+                    "ILINK_STATE_DB",
+                    "BRIDGE_STATE_FILE",
+                    "BRIDGE_TRANSPORT",
+                )
+            }
+            iclient = ILinkClient(icfg)
+            try:
+                iclient.store.record_unknown_sender(
+                    "u_pend@im.wechat", display_name="Pending", preview="hello"
+                )
+                with mock.patch.dict(os.environ, clean_env, clear=False):
+                    srv = make_server(
+                        "127.0.0.1",
+                        0,
+                        guard=SendGuard(cfg),
+                        sender=ILinkTransport(client=iclient),
+                        ilink_config=icfg,
+                        ilink_client=iclient,
+                        ilink_store=iclient.store,
+                        start_ilink_poller=True,
+                        start_worker=False,
+                        log_fn=lambda _m: None,
+                    )
+                    app = srv.app  # type: ignore[attr-defined]
+                    t = threading.Thread(target=srv.serve_forever, daemon=True)
+                    t.start()
+                    port = srv.server_address[1]
+                    base = f"http://127.0.0.1:{port}"
+                    try:
+                        code, st, _ = self._http(base, "GET", "/status")
+                        self.assertEqual(code, 200)
+                        self.assertEqual(st["transport"], "ilink")
+                        self.assertTrue(st["ilink_authenticated"])
+                        self.assertTrue(st["ilink_poller_running"])
+                        self.assertFalse(st["supports_stage"])
+                        self.assertEqual(st["ilink_pending"], 1)
+                    finally:
+                        srv.shutdown()
+                        srv.server_close()
+                        app.shutdown()
+
+                    self.assertFalse(app.status()["ilink_poller_running"])
+            finally:
+                iclient.close()
+
+            # Production path (sender=None): test BRIDGE_TRANSPORT=ilink (unauthenticated),
+            # wxsend, onebot, plus explicit OneBotTransport and custom stage callable.
+            with mock.patch.dict(
+                os.environ,
+                {
+                    **clean_env,
+                    "BRIDGE_TRANSPORT": "ilink",
+                    "ILINK_TOKEN_FILE": str(Path(tmp) / "missing-token.json"),
+                },
+                clear=False,
+            ):
+                app_prod_ilink = BridgeApp(
+                    guard=SendGuard(cfg),
+                    start_worker=False,
+                    log_fn=lambda _m: None,
+                )
+                try:
+                    st_prod = app_prod_ilink.status()
+                    self.assertEqual(st_prod["transport"], "ilink")
+                    self.assertFalse(st_prod["ilink_authenticated"])
+                    self.assertFalse(st_prod["supports_stage"])
+                finally:
+                    app_prod_ilink.shutdown()
+
+            for env_transport, expected_stage in (("wxsend", True), ("onebot", False)):
+                with mock.patch.dict(
+                    os.environ,
+                    {**clean_env, "BRIDGE_TRANSPORT": env_transport},
+                    clear=False,
+                ):
+                    app_env = BridgeApp(
+                        guard=SendGuard(cfg),
+                        start_worker=False,
+                        log_fn=lambda _m: None,
+                    )
+                    try:
+                        st_env = app_env.status()
+                        self.assertEqual(st_env["transport"], env_transport)
+                        self.assertFalse(st_env["ilink_authenticated"])
+                        self.assertEqual(st_env["supports_stage"], expected_stage)
+                    finally:
+                        app_env.shutdown()
+
+        # Explicit OneBotTransport + custom callables (with and without draft_only)
+        with mock.patch.dict(os.environ, clean_env, clear=False):
+            app_ob = BridgeApp(
+                guard=SendGuard(cfg),
+                sender=OneBotTransport(),
+                start_worker=False,
+                log_fn=lambda _m: None,
+            )
+            try:
+                st_ob = app_ob.status()
+                self.assertEqual(st_ob["transport"], "onebot")
+                self.assertFalse(st_ob["supports_stage"])
+            finally:
+                app_ob.shutdown()
+
+            srv_plain, app_plain, guard_plain, _, _, base_plain = self._start_server(
+                cfg, sender_fn=lambda target, text, dn="": "ok"
+            )
+            try:
+                code, st_plain, _ = self._http(base_plain, "GET", "/status")
+                self.assertEqual(code, 200)
+                self.assertEqual(st_plain["transport"], "custom")
+                self.assertFalse(st_plain["supports_stage"])
+            finally:
+                self._stop_server(srv_plain, app_plain, guard_plain)
+
+            srv_stage, app_stage, guard_stage, _, _, base_stage = self._start_server(
+                cfg, sender_fn=lambda target, text, dn="", draft_only=False: "ok"
+            )
+            try:
+                code, st_stage, _ = self._http(base_stage, "GET", "/status")
+                self.assertEqual(code, 200)
+                self.assertEqual(st_stage["transport"], "custom")
+                self.assertTrue(st_stage["supports_stage"])
+            finally:
+                self._stop_server(srv_stage, app_stage, guard_stage)
+
+        self.assertIn("transportPill.textContent = 'Transport: ' + transportName", DASH)
+        self.assertIn("ilinkPill.textContent =", DASH)
+        self.assertNotIn("transportPill.innerHTML", DASH)
+        self.assertNotIn("ilinkPill.innerHTML", DASH)
+
+
 if __name__ == "__main__":
     unittest.main()

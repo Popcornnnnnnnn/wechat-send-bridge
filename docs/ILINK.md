@@ -12,9 +12,9 @@ This document describes the stdlib-only `src/ilink.py` adapter, its host-only al
 
 1. Start QR login (`GET /ilink/bot/get_bot_qrcode?bot_type=3`):
    ```bash
-   ILINK_TOKEN_FILE=./ilink-token.json python3 src/ilink.py qr-login
+   ILINK_TOKEN_FILE=./ilink-token.json python3 src/ilink.py qr-login --open
    ```
-   Or programmatically via `ILinkClient(ILinkConfig(...)).start_qr_login()` and `poll_qr_status()`.
+   Pass `--open` to validate the `https://` QR URL and launch it in your default browser automatically, or `--json` for machine-readable NDJSON progress. Or invoke programmatically via `ILinkClient(ILinkConfig(...)).start_qr_login()` and `poll_qr_status()`.
 2. Scan the QR code with the WeChat mobile app and confirm.
 3. On confirmation (`status == "confirmed"`), `ILinkClient` writes the token JSON (`bot_token`, `ilink_bot_id`, `ilink_user_id`, `baseurl`) atomically via `tempfile` + `os.replace` with **`0600`** permissions.
 
