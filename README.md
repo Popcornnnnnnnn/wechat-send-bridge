@@ -9,6 +9,14 @@
 配套只读侧用 [wechat-mcp](https://github.com/Popcornnnnnnnn/wechat-mcp) 读本地历史；本仓库只负责「写出去」这一小段，
 两边通过一个普通的 stdin/stdout JSON 契约解耦。
 
+## 让 AI Agent 引导配置
+
+不用手动拼接环境变量——直接把下面这句话发给你的 AI Agent（Claude Code、Codex、Cursor、Antigravity 等），它会先探测当前 macOS 微信版本（`4.2+` 优先推荐官方 `iLink` Bot、`4.0/4.1` 可选 `wxsend` 草稿 `stage` / 直发 `send`），并用清晰的选项引导你完成本地配置与审批对接：
+
+```text
+请按 https://raw.githubusercontent.com/Popcornnnnnnnn/wechat-mcp/main/skills/wechat-mcp-setup/SKILL.md 探测我的 Mac 微信版本，用清晰的选项引导我选 iLink Bot 或 wxsend 草稿模式，并帮我完成 wechat-send-bridge 与审批护栏配置。
+```
+
 ## 它是什么
 
 | 组件 | 作用 | 是否碰微信进程 |
