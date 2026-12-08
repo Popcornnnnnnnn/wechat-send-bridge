@@ -15,12 +15,14 @@ Security model:
 """
 from __future__ import annotations
 
+import argparse
 import base64
 import http.client
 import json
 import os
 import re
 import secrets
+import shlex
 import sqlite3
 import stat
 import tempfile
@@ -30,6 +32,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import webbrowser
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -141,6 +144,31 @@ def validate_loopback_url(url: str) -> str:
     return _validate_http_url(url, label="ILINK_MCP_API_URL", loopback_only=True)
 
 
+def validate_qr_open_url(url: str) -> str:
+    """Validate an externally supplied QR login URL before passing it to a browser."""
+    raw = str(url or "").strip()
+    if not raw:
+        raise ValueError("qrcode_img_content is empty")
+    if re.search(r"[\x00-\x1f\x7f-\x9f\s]", raw):
+        raise ValueError("qrcode_img_content must not contain control characters or whitespace")
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme.lower() != "https":
+        raise ValueError(
+            f"qrcode_img_content must use https://, got {parsed.scheme!r}"
+        )
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("qrcode_img_content must not contain userinfo")
+    if not parsed.hostname:
+        raise ValueError("qrcode_img_content missing host")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("qrcode_img_content has invalid port") from exc
+    if port is not None and (port <= 0 or port > 65535):
+        raise ValueError(f"qrcode_img_content has invalid port: {port}")
+    return raw
+
+
 def redact_secrets(text: str, *, extra_secrets: tuple[str, ...] = ()) -> str:
     """Redact common credential formats and explicit runtime tokens from text."""
     out = str(text or "")
@@ -159,7 +187,7 @@ def sanitize_preview(
     text: str, *, max_len: int = 120, extra_secrets: tuple[str, ...] = ()
 ) -> str:
     """Collapse control chars/whitespace, redact secrets, and truncate for storage/UI."""
-    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or ""))
+    cleaned = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", str(text or ""))
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     cleaned = redact_secrets(cleaned, extra_secrets=extra_secrets)
     if max_len > 0 and len(cleaned) > max_len:
@@ -1635,6 +1663,31 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     args = sys.argv[1:] if argv is None else argv
     cmd = args[0] if args else "status"
+    if cmd not in ("status", "qr-login"):
+        print(f"unknown subcommand: {cmd}", file=sys.stderr)
+        return 2
+
+    qr_args: Optional[argparse.Namespace] = None
+    if cmd == "qr-login":
+        parser = argparse.ArgumentParser(prog="ilink.py qr-login", allow_abbrev=False)
+        parser.add_argument(
+            "--json",
+            action="store_true",
+            help="Emit machine-readable NDJSON lines instead of human progress.",
+        )
+        parser.add_argument(
+            "--open",
+            action="store_true",
+            help="Validate https:// QR link and open it in the default browser.",
+        )
+        try:
+            qr_args = parser.parse_args(args[1:])
+        except SystemExit as exc:
+            return int(exc.code) if isinstance(exc.code, int) else 2
+    elif args[1:]:
+        print(f"unexpected arguments for status: {' '.join(args[1:])}", file=sys.stderr)
+        return 2
+
     cfg = ILinkConfig.from_env()
     client = ILinkClient(cfg)
     try:
@@ -1652,33 +1705,88 @@ def main(argv: Optional[list[str]] = None) -> int:
                 )
             )
             return 0
-        if cmd == "qr-login":
-            qr = client.start_qr_login()
-            print(
-                json.dumps(
-                    {
-                        "qrcode": qr.get("qrcode"),
-                        "qrcode_img_content": qr.get("qrcode_img_content"),
-                    }
-                ),
-                flush=True,
-            )
-            deadline = time.monotonic() + 180.0
-            while time.monotonic() < deadline:
-                st = client.poll_qr_status()
-                status = str(st.get("status") or "")
+
+        if qr_args is None:
+            return 2
+
+        qr = client.start_qr_login()
+        qr_url = str(qr.get("qrcode_img_content") or "").strip()
+        safe_url = sanitize_preview(
+            qr_url, max_len=0, extra_secrets=client._secrets_tuple()
+        )
+        if qr_args.open:
+            try:
+                qr_url = validate_qr_open_url(qr_url)
+            except ValueError as exc:
+                safe_err = sanitize_preview(
+                    str(exc), max_len=0, extra_secrets=client._secrets_tuple()
+                )
+                print(
+                    f"Refusing to open QR URL: {safe_err}",
+                    file=sys.stderr,
+                )
+                if safe_url:
+                    print(f"QR URL (not opened): {safe_url}", file=sys.stderr)
+                return 1
+
+        deadline = time.monotonic() + 180.0
+        opened: Optional[bool] = None
+        if qr_args.open:
+            opened = bool(webbrowser.open(qr_url))
+
+        if qr_args.json:
+            first_obj: dict[str, Any] = {
+                "qrcode": qr.get("qrcode"),
+                "qrcode_img_content": qr_url,
+            }
+            if opened is not None:
+                first_obj["opened"] = opened
+            print(json.dumps(first_obj), flush=True)
+        else:
+            print("Scan this QR code with WeChat to authorize iLink Bot:", flush=True)
+            print(f"  {safe_url}", flush=True)
+            if opened is not None:
+                note = (
+                    "Opened QR code link in your default browser."
+                    if opened
+                    else "Could not launch browser automatically; open the HTTPS URL above manually."
+                )
+                print(note, flush=True)
+
+        last_status: Optional[str] = None
+        while time.monotonic() < deadline:
+            st = client.poll_qr_status()
+            status = str(st.get("status") or "")
+            if qr_args.json:
                 print(json.dumps({"status": status}), flush=True)
-                if status == "confirmed":
-                    print("QR login confirmed; token saved.", flush=True)
-                    return 0
-                if status == "expired":
-                    print("QR expired.", file=sys.stderr)
-                    return 1
-                time.sleep(2.0)
-            print("QR login timed out.", file=sys.stderr)
-            return 1
-        print(f"unknown subcommand: {cmd}", file=sys.stderr)
-        return 2
+            else:
+                safe_status = sanitize_preview(
+                    status, max_len=0, extra_secrets=client._secrets_tuple()
+                )
+                if safe_status and safe_status != last_status:
+                    print(f"QR login status: {safe_status}", flush=True)
+                    last_status = safe_status
+
+            if status == "confirmed":
+                if not qr_args.json:
+                    token_hint = cfg.token_file or "./ilink-token.json"
+                    print(
+                        f"QR login confirmed; token saved ({token_hint}).",
+                        flush=True,
+                    )
+                    print(
+                        "Next step: "
+                        f"BRIDGE_TRANSPORT=ilink ILINK_TOKEN_FILE={shlex.quote(token_hint)} "
+                        "python3 src/bridge.py",
+                        flush=True,
+                    )
+                return 0
+            if status == "expired":
+                print("QR expired.", file=sys.stderr)
+                return 1
+            time.sleep(2.0)
+        print("QR login timed out.", file=sys.stderr)
+        return 1
     finally:
         client.close()
 

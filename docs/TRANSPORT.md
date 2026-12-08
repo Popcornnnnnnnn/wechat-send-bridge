@@ -122,6 +122,8 @@ ALLOWED_TARGETS=filehelper \
   python3 src/bridge.py
 ```
 
+`GET /status` exposes `transport`, `ilink_authenticated` (whether a local iLink bot token is loaded), `ilink_poller_running`, and `supports_stage` (true for `wxsend` and custom callables accepting `draft_only`) so callers such as `wechat-mcp` can inspect bridge health and capabilities over loopback without guessing.
+
 Via an external pipeline:
 
 ```bash

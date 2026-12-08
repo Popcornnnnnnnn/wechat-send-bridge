@@ -84,7 +84,7 @@ SELF_WXID=wxid_you \
 ```
 
 看板提供：
-- **Guard 状态灯 + Pause/Resume 开关**（`GET /status`、`POST /control`）
+- **Guard 状态灯 + Pause/Resume 开关 + Transport / iLink 状态徽标**（`GET /status`、`POST /control`；`/status` 返回 `transport`、`ilink_authenticated`、`ilink_poller_running`、`supports_stage`）
 - **1 分钟 / 1 小时 / 24 小时发送计数与限额**、连续失败计数
 - **待审批队列**（`GET /approvals`、`POST /approve`、`POST /reject`）
 - **手动测试发送**（`POST /send` 同样经过 `SendGuard`）与最近事件流（`GET /events`）
@@ -170,7 +170,7 @@ else:
 - ✅ `wxsend` 支持 `bounds` / `chats` / `header` / `verify` / `open` / `send` / `stage` / `send-file` / `json`，支持 Header 预检、AX + Vision OCR 侧边栏直选、OCR 空白帧检测与 AX 标题回退、`flock` 全局 GUI 锁、草稿暂存与隔离目录附件发送
 - ✅ `src/outbox.py` 提供纯 stdlib 文件队列（`0700`/`0600` 原子写入与单消费者 `flock` 排空）
 - ✅ `SendGuard` + `bridge.py` 已补齐白名单、多级配额、去重/防群发、静默时段、熔断器、人工审批队列、`stage` 草稿模式及防 XSS 看板
-- ✅ `ilink.py` 提供官方 iLink Bot（1:1 QR/长轮询 + 本地只读指令 `/stats` `/search` `/dossier` `/recalls` + 主机端隔离白名单锁 `/ilink/approve` `/ilink/reject`）
+- ✅ `ilink.py` 提供官方 iLink Bot（1:1 QR/长轮询、`qr-login --open` / `--json` + 本地只读指令 `/stats` `/search` `/dossier` `/recalls` + 主机端隔离白名单锁 `/ilink/approve` `/ilink/reject`）
 - ✅ `make test` 与 `make sanitize` 覆盖核心护栏、Outbox 队列、`wxsend` 参数/锁/附件校验、HTTP 桥、iLink 适配器及脱敏检查
 - ⚠️ 风险仍以**行为风险**为主（参见 [SAFETY.md](SAFETY.md)）：UI 搜索/坐标仍受当前窗口尺寸与权限影响；窗口小于 900×600、微信不在前台、用户正在键鼠操作、AX 匹配存在同名歧义或标题校验失败时，`wxsend` 会直接拒绝发送
 - ⚠️ **WeChat 4.2+ 桌面端限制**（已在 `4.2.1.12` 实测）：新版 macOS 微信默认对主窗口开启 `NSWindowSharingNone`（非系统截屏呈空白帧或穿透露出桌面壁纸）并收紧了桌面 GUI 自动化风控（可能触发强制踢下线要求重新扫码）；在同时移除 AX 节点并开启窗口防捕获的版本上，`wxsend` 会按预期 fail-closed 拒发（`exit 6`），不建议盲发或强绕。需使用 `wxsend` 请保留 `4.1.x`（如 `4.1.12`），或改用官方 `ilink` Bot 通道（`BRIDGE_TRANSPORT=ilink`）。

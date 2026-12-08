@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import io
 import os
 import random
 import stat
@@ -9,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -25,9 +27,11 @@ from ilink import (
     ILinkTransport,
     _mcp_get_json,
     handle_owner_command,
+    main as ilink_main,
     redact_secrets,
     validate_base_url,
     validate_loopback_url,
+    validate_qr_open_url,
 )
 
 
@@ -48,6 +52,7 @@ class _MockILinkServer:
         self.lock = threading.Lock()
         self.qr_polls = 0
         self.qr_statuses = ["wait", "scaned", "confirmed"]
+        self.qr_img_url = "https://ilink.invalid/qr/qr-abc-123"
         self.issued_token = "bot_tok_" + "mock_secret_123456"
         self.bot_id = "bot123@im.bot"
         self.owner_user_id = "owner1@im.wechat"
@@ -80,7 +85,7 @@ class _MockILinkServer:
                         200,
                         {
                             "qrcode": "qr-abc-123",
-                            "qrcode_img_content": "https://ilink.invalid/qr/qr-abc-123",
+                            "qrcode_img_content": parent.qr_img_url,
                         },
                     )
                     return
@@ -901,6 +906,187 @@ class TestILink(unittest.TestCase):
                 finally:
                     app_poll.shutdown()
         finally:
+            mock_ilink.close()
+
+
+    def test_qr_login_cli_human_json_and_open_safety(self) -> None:
+        import types
+        import ilink as ilink_mod
+
+        self.assertEqual(
+            validate_qr_open_url("HTTPS://ilink.invalid/qr/abc?t=1#frag"),
+            "HTTPS://ilink.invalid/qr/abc?t=1#frag",
+        )
+        for bad_url in (
+            "",
+            "   ",
+            "http://ilink.invalid/qr",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://user@ilink.invalid/qr",
+            "https://user:pass@ilink.invalid/qr",
+            "https://ilink.invalid/qr\n\x1b[31m",
+            "https://ilink.invalid/qr\tX",
+            "https://ilink.invalid/qr\x9b31m",
+            "https://ilink.invalid:99999/qr",
+            "https://ilink.invalid:notaport/qr",
+        ):
+            with self.assertRaises(ValueError):
+                validate_qr_open_url(bad_url)
+
+        # CLI argument validation returns exit codes cleanly (never raises SystemExit)
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(ilink_main(["qr-login", "--bogus"]), 2)
+            self.assertEqual(ilink_main(["qr-login", "--js"]), 2)
+            self.assertEqual(ilink_main(["status", "extra"]), 2)
+            self.assertEqual(ilink_main(["unknown-subcmd"]), 2)
+
+        mock_ilink = _MockILinkServer()
+        orig_qr_url = mock_ilink.qr_img_url
+        try:
+            def _make_time_stub() -> types.SimpleNamespace:
+                now = [0.0]
+
+                def _mono() -> float:
+                    return now[0]
+
+                def _sleep(sec: float) -> None:
+                    now[0] += float(sec)
+
+                return types.SimpleNamespace(monotonic=_mono, sleep=_sleep)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                # 1. Human mode deduplicates repeated status updates, strips ESC/C1 control seqs, hides bot_token
+                mock_ilink.qr_polls = 0
+                mock_ilink.qr_statuses = [
+                    "wait\x1b[31m",
+                    "wait",
+                    "scaned",
+                    "scaned\x9b0m",
+                    "confirmed",
+                ]
+                tok1 = Path(tmp) / "tok-human.json"
+                env1 = {
+                    "ILINK_BASE_URL": mock_ilink.base_url,
+                    "ILINK_TOKEN_FILE": str(tok1),
+                    "ILINK_STATE_DB": str(Path(tmp) / "state1.sqlite"),
+                }
+                stdout_buf = io.StringIO()
+                stderr_buf = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, env1, clear=False),
+                    mock.patch.object(ilink_mod, "time", _make_time_stub()),
+                    mock.patch("sys.stdout", stdout_buf),
+                    mock.patch("sys.stderr", stderr_buf),
+                ):
+                    rc = ilink_main(["qr-login"])
+                self.assertEqual(rc, 0)
+                out = stdout_buf.getvalue()
+                self.assertNotIn("\x1b", out)
+                self.assertNotIn("\x9b", out)
+                self.assertIn("https://ilink.invalid/qr/qr-abc-123", out)
+                self.assertEqual(out.count("QR login status: wait"), 2)  # wait[31m and wait differ cleanly without ESC
+                self.assertEqual(out.count("QR login status: scaned"), 2)
+                self.assertEqual(out.count("QR login status: confirmed"), 1)
+                self.assertIn("BRIDGE_TRANSPORT=ilink", out)
+                self.assertNotIn(mock_ilink.issued_token, out)
+                self.assertNotIn(mock_ilink.issued_token, stderr_buf.getvalue())
+                self.assertTrue(tok1.exists())
+
+                # Verify deduplication on identical human status lines
+                mock_ilink.qr_polls = 0
+                mock_ilink.qr_statuses = ["wait", "wait", "scaned", "scaned", "confirmed"]
+                stdout_dedup = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, env1, clear=False),
+                    mock.patch.object(ilink_mod, "time", _make_time_stub()),
+                    mock.patch("sys.stdout", stdout_dedup),
+                ):
+                    rc_dedup = ilink_main(["qr-login"])
+                self.assertEqual(rc_dedup, 0)
+                self.assertEqual(stdout_dedup.getvalue().count("QR login status: wait"), 1)
+                self.assertEqual(stdout_dedup.getvalue().count("QR login status: scaned"), 1)
+
+                # 2a. --json without --open emits pure NDJSON without 'opened'
+                mock_ilink.qr_polls = 0
+                mock_ilink.qr_statuses = ["wait", "confirmed"]
+                tok2a = Path(tmp) / "tok-json-noopen.json"
+                env2a = {
+                    "ILINK_BASE_URL": mock_ilink.base_url,
+                    "ILINK_TOKEN_FILE": str(tok2a),
+                    "ILINK_STATE_DB": str(Path(tmp) / "state2a.sqlite"),
+                }
+                stdout_noopen = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, env2a, clear=False),
+                    mock.patch.object(ilink_mod, "time", _make_time_stub()),
+                    mock.patch("sys.stdout", stdout_noopen),
+                ):
+                    self.assertEqual(ilink_main(["qr-login", "--json"]), 0)
+                noopen_lines = [
+                    json.loads(line)
+                    for line in stdout_noopen.getvalue().strip().splitlines()
+                    if line.strip()
+                ]
+                self.assertEqual(noopen_lines[0]["qrcode"], "qr-abc-123")
+                self.assertNotIn("opened", noopen_lines[0])
+
+                # 2b. --json --open reports opened=False when browser launch fails
+                mock_ilink.qr_polls = 0
+                mock_ilink.qr_statuses = ["wait", "confirmed"]
+                tok2 = Path(tmp) / "tok-json.json"
+                env2 = {
+                    "ILINK_BASE_URL": mock_ilink.base_url,
+                    "ILINK_TOKEN_FILE": str(tok2),
+                    "ILINK_STATE_DB": str(Path(tmp) / "state2.sqlite"),
+                }
+                stdout_json = io.StringIO()
+                mock_web = types.SimpleNamespace(open=mock.Mock(return_value=False))
+                with (
+                    mock.patch.dict(os.environ, env2, clear=False),
+                    mock.patch.object(ilink_mod, "time", _make_time_stub()),
+                    mock.patch.object(ilink_mod, "webbrowser", mock_web),
+                    mock.patch("sys.stdout", stdout_json),
+                ):
+                    rc_json = ilink_main(["qr-login", "--json", "--open"])
+                self.assertEqual(rc_json, 0)
+                mock_web.open.assert_called_once_with("https://ilink.invalid/qr/qr-abc-123")
+                ndjson_lines = [
+                    json.loads(line)
+                    for line in stdout_json.getvalue().strip().splitlines()
+                    if line.strip()
+                ]
+                self.assertEqual(ndjson_lines[0]["opened"], False)
+                self.assertEqual([x.get("status") for x in ndjson_lines[1:]], ["wait", "confirmed"])
+
+                # 3. --open refuses non-HTTPS, empty, and control-char URLs cleanly in fresh env
+                for idx, bad_scheme_url in enumerate(
+                    ("", "file:///etc/passwd", "javascript:alert(1)", "https://ilink.invalid/qr\x1b[31m")
+                ):
+                    mock_ilink.qr_polls = 0
+                    mock_ilink.qr_img_url = bad_scheme_url
+                    fresh_env = {
+                        "ILINK_BASE_URL": mock_ilink.base_url,
+                        "ILINK_TOKEN_FILE": str(Path(tmp) / f"tok-bad-{idx}.json"),
+                        "ILINK_STATE_DB": str(Path(tmp) / f"state-bad-{idx}.sqlite"),
+                    }
+                    out_bad = io.StringIO()
+                    err_bad = io.StringIO()
+                    mock_web_bad = types.SimpleNamespace(open=mock.Mock())
+                    with (
+                        mock.patch.dict(os.environ, fresh_env, clear=False),
+                        mock.patch.object(ilink_mod, "webbrowser", mock_web_bad),
+                        mock.patch("sys.stdout", out_bad),
+                        mock.patch("sys.stderr", err_bad),
+                    ):
+                        rc_bad = ilink_main(["qr-login", "--open"])
+                    self.assertEqual(rc_bad, 1)
+                    self.assertEqual(out_bad.getvalue(), "")
+                    mock_web_bad.open.assert_not_called()
+                    self.assertIn("Refusing to open QR URL:", err_bad.getvalue())
+                    self.assertNotIn("\x1b", err_bad.getvalue())
+        finally:
+            mock_ilink.qr_img_url = orig_qr_url
             mock_ilink.close()
 
 

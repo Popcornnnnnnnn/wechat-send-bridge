@@ -8,7 +8,7 @@ injection-free wxsend binary (BRIDGE_TRANSPORT=wxsend).
 Endpoints:
   GET  /               Live dashboard (status, quotas, approvals, iLink senders, events)
   GET  /events         Recent event log (JSON list)
-  GET  /status         SendGuard state, send_mode, counts, limits, and config summary
+  GET  /status         SendGuard state, send_mode, transport, iLink state, counts, limits, and config summary
   GET  /approvals      Pending (or ?status=all) manual approvals
   GET  /ilink/pending  Localhost-only list of pending/approved/blocked iLink senders
   POST /onebot         Receive forwarded events -> humanized delay queue -> SendGuard
@@ -272,6 +272,21 @@ def send_text(target: str, text: str, display_name: str = "") -> str:
     return detail if ok or detail.startswith("ERR ") else "ERR " + detail
 
 
+def _sender_supports_stage(transport_name: str, sender: Callable[..., Any]) -> bool:
+    if transport_name == "wxsend":
+        return True
+    if transport_name in ("ilink", "onebot"):
+        return False
+    try:
+        sig = inspect.signature(sender)
+    except (ValueError, TypeError):
+        return False
+    params = sig.parameters
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()) or (
+        "draft_only" in params
+    )
+
+
 def _invoke_sender(
     sender: Callable[..., Any],
     target: str,
@@ -415,6 +430,14 @@ class BridgeApp:
 
         if sender is not None:
             self.sender = sender
+            if isinstance(sender, ILinkTransport):
+                self.transport_name = "ilink"
+            elif isinstance(sender, WxSendTransport):
+                self.transport_name = "wxsend"
+            elif isinstance(sender, OneBotTransport):
+                self.transport_name = "onebot"
+            else:
+                self.transport_name = "custom"
             if self.ilink_client is None and isinstance(self.sender, ILinkTransport):
                 self.ilink_client = self.sender.client
         else:
@@ -430,11 +453,13 @@ class BridgeApp:
                 self.sender = ILinkTransport(client=self.ilink_client)
             else:
                 self.sender = build_transport(transport_name)
+            self.transport_name = transport_name
 
         if start_ilink_poller and self.ilink_client is None:
             self.ilink_client = ILinkClient(
                 self.ilink_config, store=self.ilink_store
             )
+        self._supports_stage = _sender_supports_stage(self.transport_name, self.sender)
 
         self.events: collections.deque[dict[str, Any]] = collections.deque(maxlen=300)
         self._events_lock = threading.Lock()
@@ -461,6 +486,14 @@ class BridgeApp:
         st = self.guard.status()
         with self._send_mode_lock:
             st["send_mode"] = self.send_mode
+        st["transport"] = self.transport_name
+        st["ilink_authenticated"] = bool(
+            self.ilink_client is not None and self.ilink_client.is_authenticated
+        )
+        st["ilink_poller_running"] = bool(
+            self._ilink_thread is not None and self._ilink_thread.is_alive()
+        )
+        st["supports_stage"] = self._supports_stage
         st["ilink_pending"] = len(self.ilink_store.list_senders(status="pending"))
         return st
 
@@ -1150,6 +1183,8 @@ button{cursor:pointer} .bar{display:flex;gap:8px;align-items:center;flex-wrap:wr
   <button id="toggleBtn" onclick="togglePause()">Pause</button>
   <span id="modePill" class="pill ok">Mode: send</span>
   <button id="modeBtn" onclick="toggleSendMode()">Switch to Stage</button>
+  <span id="transportPill" class="pill">Transport: -</span>
+  <span id="ilinkPill" class="pill">iLink: -</span>
   <span class="mono" style="color:#aaa">1m: <span id="q1m">-</span> &nbsp; 1h: <span id="q1h">-</span> &nbsp; 24h: <span id="q1d">-</span> &nbsp; staged: <span id="qstaged">0</span> &nbsp; failures: <span id="qfail">0</span></span>
 </div>
 <div class="bar"><span class="in">in</span> received &nbsp; <span class="out">out</span> auto-sent &nbsp; <span class="stage">staged</span> draft-staged &nbsp; <span class="err">err</span> failed &nbsp; <span class="ctl">ctl</span> guard</div>
@@ -1204,6 +1239,25 @@ async function refresh(){
     if (!sendModeSynced) {
       document.getElementById('draftOnly').checked = (currentSendMode === 'stage');
       sendModeSynced = true;
+    }
+
+    const transportName = typeof status.transport === 'string' && status.transport ? status.transport : 'unknown';
+    const transportPill = document.getElementById('transportPill');
+    transportPill.className = 'pill ' + (transportName === 'ilink' ? 'stage' : 'ok');
+    transportPill.textContent = 'Transport: ' + transportName;
+
+    const ilinkPill = document.getElementById('ilinkPill');
+    const ilinkAuth = Boolean(status.ilink_authenticated);
+    const ilinkPoller = Boolean(status.ilink_poller_running);
+    if (ilinkAuth) {
+      ilinkPill.className = 'pill ok';
+      ilinkPill.textContent = ilinkPoller ? 'iLink: authenticated (polling)' : 'iLink: authenticated';
+    } else if (transportName === 'ilink' || ilinkPoller) {
+      ilinkPill.className = 'pill paused';
+      ilinkPill.textContent = 'iLink: unauthenticated';
+    } else {
+      ilinkPill.className = 'pill';
+      ilinkPill.textContent = 'iLink: inactive';
     }
 
     const c = status.counts || {};
