@@ -25,6 +25,7 @@ import secrets
 import shlex
 import sqlite3
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -378,11 +379,16 @@ class ILinkStore:
                 check_same_thread=False,
                 isolation_level=None,
             )
-            os.chmod(path, 0o600)
-        self._init_db()
+            if os.name != "nt":
+                os.chmod(path, 0o600)
+        try:
+            self._init_db()
+        except BaseException:
+            self.close()
+            raise
 
     def _chmod_db_files(self) -> None:
-        if self._db_path is None:
+        if os.name == "nt" or self._db_path is None:
             return
         for suffix in ("", "-wal", "-shm"):
             candidate = Path(str(self._db_path) + suffix)
@@ -465,6 +471,12 @@ class ILinkStore:
             if not self._closed:
                 self._closed = True
                 self._conn.close()
+
+    def __enter__(self) -> ILinkStore:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
 
     def get_sync_cursor(self) -> str:
         with self._lock:
@@ -736,6 +748,12 @@ class ILinkClient:
         if self._owns_store:
             self.store.close()
 
+    def __enter__(self) -> ILinkClient:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
     @property
     def bot_token(self) -> str:
         with self._token_lock:
@@ -827,16 +845,25 @@ class ILinkClient:
         fd, tmp_name = tempfile.mkstemp(
             prefix=".ilink-token-", suffix=".tmp", dir=str(target_path.parent)
         )
+        fd_owned = True
         try:
-            os.chmod(tmp_name, 0o600)
+            if os.name != "nt":
+                os.chmod(tmp_name, 0o600)
+            fd_owned = False
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=2, sort_keys=True)
                 f.write("\n")
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_name, str(target_path))
-            os.chmod(str(target_path), 0o600)
+            if os.name != "nt":
+                os.chmod(str(target_path), 0o600)
         except BaseException:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             try:
                 os.unlink(tmp_name)
             except OSError:
@@ -1207,11 +1234,22 @@ class ILinkTransport:
         client: Optional[ILinkClient] = None,
         config: Optional[ILinkConfig] = None,
     ) -> None:
+        self._owns_client = client is None
         self.client = (
             client
             if client is not None
             else ILinkClient(config if config is not None else ILinkConfig.from_env())
         )
+
+    def close(self) -> None:
+        if self._owns_client:
+            self.client.close()
+
+    def __enter__(self) -> ILinkTransport:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
 
     def __call__(
         self,
@@ -1979,9 +2017,16 @@ def process_ilink_message(
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    import sys
-
     args = sys.argv[1:] if argv is None else argv
+    if args and args[0] in ("-h", "--help"):
+        print(
+            "usage: ilink.py [-h] {status,qr-login} ...\n\n"
+            "Official Tencent iLink / ClawBot CLI.\n\n"
+            "subcommands:\n"
+            "  status      Show iLink authentication and configuration status (default)\n"
+            "  qr-login    Run interactive QR login (--open, --json)"
+        )
+        return 0
     cmd = args[0] if args else "status"
     if cmd not in ("status", "qr-login"):
         print(f"unknown subcommand: {cmd}", file=sys.stderr)
@@ -2089,17 +2134,35 @@ def main(argv: Optional[list[str]] = None) -> int:
 
             if status == "confirmed":
                 if not qr_args.json:
-                    token_hint = cfg.token_file or "./ilink-token.json"
+                    token_hint = cfg.token_file or (
+                        r".\ilink-token.json"
+                        if sys.platform == "win32"
+                        else "./ilink-token.json"
+                    )
                     print(
                         f"QR login confirmed; token saved ({token_hint}).",
                         flush=True,
                     )
-                    print(
-                        "Next step: "
-                        f"BRIDGE_TRANSPORT=ilink ILINK_TOKEN_FILE={shlex.quote(token_hint)} "
-                        "python3 src/bridge.py",
-                        flush=True,
-                    )
+                    if sys.platform == "win32":
+                        ps_token = (
+                            token_hint.replace("`", "``")
+                            .replace('"', '`"')
+                            .replace("$", "`$")
+                        )
+                        print(
+                            "Next step: "
+                            f'$env:BRIDGE_TRANSPORT="ilink"; '
+                            f'$env:ILINK_TOKEN_FILE="{ps_token}"; '
+                            r"python src\bridge.py",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            "Next step: "
+                            f"BRIDGE_TRANSPORT=ilink ILINK_TOKEN_FILE={shlex.quote(token_hint)} "
+                            "python3 src/bridge.py",
+                            flush=True,
+                        )
                 return 0
             if status == "expired":
                 print("QR expired.", file=sys.stderr)

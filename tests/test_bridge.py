@@ -7,6 +7,7 @@ import os
 import random
 import socket
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -17,6 +18,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import bridge as bridge_mod
 from bridge import (
     BridgeApp,
     DASH,
@@ -28,6 +30,22 @@ from bridge import (
 )
 from guard import GuardConfig, SendGuard
 from ilink import ILinkTransport
+
+
+def _write_fake_wxsend(dir_path: Path, name: str, py_body: str) -> Path:
+    if os.name == "nt":
+        py_path = dir_path / f"{name}.py"
+        py_path.write_text(py_body, encoding="utf-8")
+        cmd_path = dir_path / f"{name}.cmd"
+        cmd_path.write_text(
+            f'@echo off\r\n"{sys.executable}" "{py_path}" %*\r\nexit /b %ERRORLEVEL%\r\n',
+            encoding="utf-8",
+        )
+        return cmd_path
+    script_path = dir_path / f"{name}.py"
+    script_path.write_text("#!/usr/bin/env python3\n" + py_body, encoding="utf-8")
+    os.chmod(script_path, stat.S_IRWXU)
+    return script_path
 
 
 class FakeClock:
@@ -418,39 +436,46 @@ class TestBridgeServer(unittest.TestCase):
 
     def test_wxsend_subprocess_transport(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            ok_script = Path(tmp) / "fake_wxsend_ok.py"
-            ok_script.write_text(
-                "#!/usr/bin/env python3\n"
+            ok_script = _write_fake_wxsend(
+                Path(tmp),
+                "fake_wxsend_ok",
                 "import json, sys\n"
                 "req = json.load(sys.stdin)\n"
                 "assert req['target'] == 'filehelper'\n"
                 "assert req['display_name'] == 'File Transfer'\n"
                 "assert req['body'] == 'hi'\n"
                 "print(json.dumps({'state': 'sent', 'target': req['target']}))\n",
-                encoding="utf-8",
             )
-            os.chmod(ok_script, stat.S_IRWXU)
 
             t_ok = WxSendTransport(str(ok_script))
             ok, detail = t_ok("filehelper", "hi", "File Transfer")
             self.assertTrue(ok)
             self.assertIn('"sent"', detail)
 
-            err_script = Path(tmp) / "fake_wxsend_err.py"
-            err_script.write_text(
-                "#!/usr/bin/env python3\n"
+            err_script = _write_fake_wxsend(
+                Path(tmp),
+                "fake_wxsend_err",
                 "import json, sys\n"
                 "sys.stdin.read()\n"
                 "print(json.dumps({'state': 'failed', 'detail': 'header mismatch', 'exit_code': 6}))\n"
                 "sys.exit(6)\n",
-                encoding="utf-8",
             )
-            os.chmod(err_script, stat.S_IRWXU)
 
             t_err = WxSendTransport(str(err_script))
             ok2, detail2 = t_err("alice", "hi", "Alice")
             self.assertFalse(ok2)
             self.assertEqual(detail2, "header mismatch")
+
+    def test_wxsend_transport_windows_missing_binary_returns_friendly_error(self) -> None:
+        with (
+            mock.patch.object(bridge_mod.sys, "platform", "win32"),
+            mock.patch.object(bridge_mod.os.path, "exists", return_value=False),
+        ):
+            tr = WxSendTransport(bin_path=bridge_mod._DEFAULT_WXSEND_BIN)
+            ok, detail = tr("filehelper", "hi")
+        self.assertFalse(ok)
+        self.assertIn("wxsend is macOS-only", detail)
+        self.assertIn("BRIDGE_TRANSPORT=ilink", detail)
 
     def test_dashboard_xss_escaping(self) -> None:
         cfg = GuardConfig()
@@ -758,16 +783,14 @@ class TestBridgeServer(unittest.TestCase):
 
     def test_wxsend_draft_only_stage_mode_and_guard_enforcement(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            stage_script = Path(tmp) / "fake_wxsend_stage.py"
-            stage_script.write_text(
-                "#!/usr/bin/env python3\n"
+            stage_script = _write_fake_wxsend(
+                Path(tmp),
+                "fake_wxsend_stage",
                 "import json, sys\n"
                 "req = json.load(sys.stdin)\n"
                 "state = 'staged' if req.get('draft_only') else 'sent'\n"
                 "print(json.dumps({'state': state, 'target': req['target'], 'draft_only': bool(req.get('draft_only'))}))\n",
-                encoding="utf-8",
             )
-            os.chmod(stage_script, stat.S_IRWXU)
 
             tr = WxSendTransport(str(stage_script))
             ok_stage, out_stage = tr("filehelper", "draft body", "File Transfer", draft_only=True)
@@ -986,16 +1009,14 @@ class TestBridgeServer(unittest.TestCase):
 
     def test_live_send_mode_switch_after_onebot_enqueue_stages_delivery(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            stage_script = Path(tmp) / "fake_wxsend_live_stage.py"
-            stage_script.write_text(
-                "#!/usr/bin/env python3\n"
+            stage_script = _write_fake_wxsend(
+                Path(tmp),
+                "fake_wxsend_live_stage",
                 "import json, sys\n"
                 "req = json.load(sys.stdin)\n"
                 "state = 'staged' if req.get('draft_only') else 'sent'\n"
                 "print(json.dumps({'state': state, 'target': req['target'], 'draft_only': bool(req.get('draft_only'))}))\n",
-                encoding="utf-8",
             )
-            os.chmod(stage_script, stat.S_IRWXU)
 
             cfg = GuardConfig(
                 allowed_targets=("alice",),
@@ -1064,7 +1085,8 @@ class TestBridgeServer(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            os.chmod(token_path, stat.S_IRUSR | stat.S_IWUSR)
+            if os.name != "nt":
+                os.chmod(token_path, stat.S_IRUSR | stat.S_IWUSR)
             state_db = Path(tmp) / "bridge-state.sqlite"
             icfg = ILinkConfig(token_file=str(token_path), state_db_path=str(state_db))
             clean_env = {
@@ -1076,16 +1098,24 @@ class TestBridgeServer(unittest.TestCase):
                     "BRIDGE_TRANSPORT",
                 )
             }
-            iclient = ILinkClient(icfg)
-            try:
+            with ILinkClient(icfg) as iclient, SendGuard(cfg) as g_status:
                 iclient.store.record_unknown_sender(
                     "u_pend@im.wechat", display_name="Pending", preview="hello"
                 )
-                with mock.patch.dict(os.environ, clean_env, clear=False):
+                poll_gate = threading.Event()
+
+                def _stub_get_updates(**_kwargs):
+                    poll_gate.wait(timeout=0.05)
+                    return {"ret": 0, "msgs": [], "get_updates_buf": ""}
+
+                with (
+                    mock.patch.dict(os.environ, clean_env, clear=False),
+                    mock.patch.object(iclient, "get_updates", side_effect=_stub_get_updates),
+                ):
                     srv = make_server(
                         "127.0.0.1",
                         0,
-                        guard=SendGuard(cfg),
+                        guard=g_status,
                         sender=ILinkTransport(client=iclient),
                         ilink_config=icfg,
                         ilink_client=iclient,
@@ -1108,13 +1138,12 @@ class TestBridgeServer(unittest.TestCase):
                         self.assertFalse(st["supports_stage"])
                         self.assertEqual(st["ilink_pending"], 1)
                     finally:
+                        poll_gate.set()
                         srv.shutdown()
                         srv.server_close()
                         app.shutdown()
 
                     self.assertFalse(app.status()["ilink_poller_running"])
-            finally:
-                iclient.close()
 
             # Production path (sender=None): test BRIDGE_TRANSPORT=ilink (unauthenticated),
             # wxsend, onebot, plus explicit OneBotTransport and custom stage callable.
@@ -1127,18 +1156,19 @@ class TestBridgeServer(unittest.TestCase):
                 },
                 clear=False,
             ):
-                app_prod_ilink = BridgeApp(
-                    guard=SendGuard(cfg),
-                    start_worker=False,
-                    log_fn=lambda _m: None,
-                )
-                try:
-                    st_prod = app_prod_ilink.status()
-                    self.assertEqual(st_prod["transport"], "ilink")
-                    self.assertFalse(st_prod["ilink_authenticated"])
-                    self.assertFalse(st_prod["supports_stage"])
-                finally:
-                    app_prod_ilink.shutdown()
+                with SendGuard(cfg) as g_prod_ilink:
+                    app_prod_ilink = BridgeApp(
+                        guard=g_prod_ilink,
+                        start_worker=False,
+                        log_fn=lambda _m: None,
+                    )
+                    try:
+                        st_prod = app_prod_ilink.status()
+                        self.assertEqual(st_prod["transport"], "ilink")
+                        self.assertFalse(st_prod["ilink_authenticated"])
+                        self.assertFalse(st_prod["supports_stage"])
+                    finally:
+                        app_prod_ilink.shutdown()
 
             for env_transport, expected_stage in (("wxsend", True), ("onebot", False)):
                 with mock.patch.dict(
@@ -1146,33 +1176,35 @@ class TestBridgeServer(unittest.TestCase):
                     {**clean_env, "BRIDGE_TRANSPORT": env_transport},
                     clear=False,
                 ):
-                    app_env = BridgeApp(
-                        guard=SendGuard(cfg),
-                        start_worker=False,
-                        log_fn=lambda _m: None,
-                    )
-                    try:
-                        st_env = app_env.status()
-                        self.assertEqual(st_env["transport"], env_transport)
-                        self.assertFalse(st_env["ilink_authenticated"])
-                        self.assertEqual(st_env["supports_stage"], expected_stage)
-                    finally:
-                        app_env.shutdown()
+                    with SendGuard(cfg) as g_env:
+                        app_env = BridgeApp(
+                            guard=g_env,
+                            start_worker=False,
+                            log_fn=lambda _m: None,
+                        )
+                        try:
+                            st_env = app_env.status()
+                            self.assertEqual(st_env["transport"], env_transport)
+                            self.assertFalse(st_env["ilink_authenticated"])
+                            self.assertEqual(st_env["supports_stage"], expected_stage)
+                        finally:
+                            app_env.shutdown()
 
         # Explicit OneBotTransport + custom callables (with and without draft_only)
         with mock.patch.dict(os.environ, clean_env, clear=False):
-            app_ob = BridgeApp(
-                guard=SendGuard(cfg),
-                sender=OneBotTransport(),
-                start_worker=False,
-                log_fn=lambda _m: None,
-            )
-            try:
-                st_ob = app_ob.status()
-                self.assertEqual(st_ob["transport"], "onebot")
-                self.assertFalse(st_ob["supports_stage"])
-            finally:
-                app_ob.shutdown()
+            with SendGuard(cfg) as g_ob:
+                app_ob = BridgeApp(
+                    guard=g_ob,
+                    sender=OneBotTransport(),
+                    start_worker=False,
+                    log_fn=lambda _m: None,
+                )
+                try:
+                    st_ob = app_ob.status()
+                    self.assertEqual(st_ob["transport"], "onebot")
+                    self.assertFalse(st_ob["supports_stage"])
+                finally:
+                    app_ob.shutdown()
 
             srv_plain, app_plain, guard_plain, _, _, base_plain = self._start_server(
                 cfg, sender_fn=lambda target, text, dn="": "ok"

@@ -7,11 +7,46 @@ import tempfile
 import threading
 import time
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from guard import GuardConfig, SendGuard
+
+
+class _USEastern2026TZ(tzinfo):
+    """Fallback US Eastern tzinfo for Windows environments without IANA tzdata."""
+
+    def utcoffset(self, dt: datetime | None) -> timedelta:
+        if dt is None:
+            return timedelta(hours=-5)
+        key = (dt.month, dt.day, dt.hour, dt.minute)
+        if key < (3, 8, 2, 0):
+            return timedelta(hours=-5)
+        if key < (11, 1, 1, 0):
+            return timedelta(hours=-4)
+        if key < (11, 1, 2, 0):
+            return timedelta(hours=-4 if dt.fold == 0 else -5)
+        return timedelta(hours=-5)
+
+    def dst(self, dt: datetime | None) -> timedelta:
+        return timedelta(hours=1) if self.utcoffset(dt) == timedelta(hours=-4) else timedelta(0)
+
+    def tzname(self, dt: datetime | None) -> str:
+        return "EDT" if self.utcoffset(dt) == timedelta(hours=-4) else "EST"
+
+    def fromutc(self, dt: datetime) -> datetime:
+        naive = dt.replace(tzinfo=None)
+        if datetime(2026, 3, 8, 7, 0) <= naive < datetime(2026, 11, 1, 6, 0):
+            return dt - timedelta(hours=4)
+        return dt - timedelta(hours=5)
+
+
+def _ny_tz() -> tzinfo:
+    try:
+        return ZoneInfo("America/New_York")
+    except ZoneInfoNotFoundError:
+        return _USEastern2026TZ()
 
 
 class FakeClock:
@@ -509,8 +544,9 @@ class TestSendGuard(unittest.TestCase):
                 state_file=str(db_path),
             )
             g1 = SendGuard(cfg, clock=clk, local_time_fn=time.gmtime)
-            mode = stat.S_IMODE(os.stat(db_path).st_mode)
-            self.assertEqual(mode, 0o600)
+            if os.name != "nt":
+                mode = stat.S_IMODE(os.stat(db_path).st_mode)
+                self.assertEqual(mode, 0o600)
 
             # Spawn 12 concurrent threads competing for 5 daily/minute slots
             results: list[bool] = []
@@ -530,10 +566,11 @@ class TestSendGuard(unittest.TestCase):
                 t.join()
 
             self.assertEqual(sum(1 for ok in results if ok), 5)
-            for suffix in ("", "-wal", "-shm"):
-                candidate = Path(str(db_path) + suffix)
-                if candidate.exists():
-                    self.assertEqual(stat.S_IMODE(os.stat(candidate).st_mode), 0o600)
+            if os.name != "nt":
+                for suffix in ("", "-wal", "-shm"):
+                    candidate = Path(str(db_path) + suffix)
+                    if candidate.exists():
+                        self.assertEqual(stat.S_IMODE(os.stat(candidate).st_mode), 0o600)
             g1.set_paused(True, "persist check")
             g1.close()
 
@@ -550,7 +587,7 @@ class TestSendGuard(unittest.TestCase):
 
     def test_quiet_hours_daytime_span(self) -> None:
         # 2026-01-01 08:59:00 UTC
-        clk = FakeClock(datetime(2026, 1, 1, 8, 59, tzinfo=ZoneInfo("UTC")).timestamp())
+        clk = FakeClock(datetime(2026, 1, 1, 8, 59, tzinfo=timezone.utc).timestamp())
         with self._make_guard(
             clk,
             allowed_targets=("alice",),
@@ -568,7 +605,7 @@ class TestSendGuard(unittest.TestCase):
             self.assertTrue(guard.check_and_reserve("alice", "after").allowed)
 
     def test_dst_boundary_daily_quota(self) -> None:
-        ny = ZoneInfo("America/New_York")
+        ny = _ny_tz()
         local_ny = lambda ts: datetime.fromtimestamp(ts, ny).timetuple()
 
         # Spring-forward day (2026-03-08, 23h day): 14:00 EDT after 02:00->03:00 jump

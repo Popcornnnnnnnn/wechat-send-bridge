@@ -17,3 +17,31 @@ jobs:
         run: make test
       - name: Run sanitization checks
         run: make sanitize
+
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run unit tests (including sanitization)
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = "src"
+          python -W default -B -m unittest discover -s tests -p "test_*.py" -v
+      - name: CLI smoke check (ilink.py)
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = "src"
+          python src\ilink.py --help
+      - name: CLI smoke check (outbox.py)
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = "src"
+          python src\outbox.py --help
+      - name: Module import smoke check
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = "src"
+          python -c "import bridge, ilink, guard, outbox; print('imports ok')"

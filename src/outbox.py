@@ -1,50 +1,108 @@
-"""Stdlib-only JSON Outbox queue with atomic 0700/0600 storage and flock drain."""
+"""Stdlib-only JSON Outbox queue with atomic private storage and cross-platform drain lock."""
 
 from __future__ import annotations
 
 import argparse
 import errno
-import fcntl
 import inspect
 import json
 import os
 import stat
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
+if os.name == "nt":
+    import msvcrt
+
+    fcntl = None  # type: ignore[assignment]
+else:
+    import fcntl
+
+    msvcrt = None  # type: ignore[assignment]
+
 MAX_ATTACHMENTS = 9
 MAX_ATTACHMENTS_BYTES = 100 * 1024 * 1024
-DEFAULT_OUTBOX_DIR = os.path.join("~", ".local", "state", "wechat-send-bridge", "outbox")
+
+
+def _default_outbox_dir() -> str:
+    if sys.platform == "win32":
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            return os.path.join(local_app_data, "wechat-send-bridge", "outbox")
+        return os.path.join("~", "AppData", "Local", "wechat-send-bridge", "outbox")
+    return os.path.join("~", ".local", "state", "wechat-send-bridge", "outbox")
+
+
+DEFAULT_OUTBOX_DIR = _default_outbox_dir()
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_WXSEND_BIN = str(_REPO_ROOT / "wxsend")
 
+_LOCK_BUSY_ERRNOS = frozenset(
+    err
+    for err in (
+        errno.EAGAIN,
+        errno.EWOULDBLOCK,
+        errno.EACCES,
+        getattr(errno, "EDEADLK", None),
+        getattr(errno, "EDEADLOCK", None),
+    )
+    if err is not None
+)
+_WIN_LOCKS_GUARD = threading.Lock()
+_WIN_LOCK_TABLE: Dict[str, threading.Lock] = {}
+
+
+def _get_win_thread_lock(lock_path: Path) -> threading.Lock:
+    key = os.path.normcase(os.path.realpath(os.fspath(lock_path)))
+    with _WIN_LOCKS_GUARD:
+        lock = _WIN_LOCK_TABLE.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _WIN_LOCK_TABLE[key] = lock
+        return lock
+
 
 class OutboxLockError(BlockingIOError):
-    """Raised when another drainer already holds the outbox flock."""
+    """Raised when another drainer already holds the outbox drain lock."""
 
 
 def _ensure_private_dir(path: Path) -> None:
-    """Create directory hierarchy and enforce 0700 permissions on path."""
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(path, 0o700)
+    """Create directory hierarchy and enforce 0700 permissions on POSIX."""
+    if os.name == "nt":
+        path.mkdir(parents=True, exist_ok=True)
+    else:
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(path, 0o700)
+
+
+def _chmod_private_fd(fd: int) -> None:
+    if os.name != "nt" and hasattr(os, "fchmod"):
+        os.fchmod(fd, 0o600)
+
+
+def _chmod_private_path(path: Union[str, os.PathLike[str]]) -> None:
+    if os.name != "nt":
+        os.chmod(path, 0o600)
 
 
 def _atomic_write_json(directory: Path, filename: str, payload: Dict[str, Any]) -> Path:
-    """Write JSON atomically with 0600 permissions inside directory."""
+    """Write JSON atomically with 0600 permissions on POSIX inside directory."""
     _ensure_private_dir(directory)
     target = directory / filename
     tmp_name = f".tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}.json"
     tmp_path = directory / tmp_name
     raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(tmp_path, open_flags, 0o600)
     closed = False
     try:
-        os.fchmod(fd, 0o600)
+        _chmod_private_fd(fd)
         view = memoryview(raw)
         written = 0
         while written < len(raw):
@@ -56,7 +114,7 @@ def _atomic_write_json(directory: Path, filename: str, payload: Dict[str, Any]) 
         os.close(fd)
         closed = True
         os.replace(tmp_path, target)
-        os.chmod(target, 0o600)
+        _chmod_private_path(target)
     except Exception:
         if not closed:
             os.close(fd)
@@ -132,6 +190,13 @@ def _run_wxsend_json(
 ) -> Tuple[bool, str, Dict[str, Any]]:
     """Default sender invoking `wxsend json` as a subprocess."""
     resolved_bin = bin_path or os.environ.get("WXSEND_BIN") or DEFAULT_WXSEND_BIN
+    if (
+        sys.platform == "win32"
+        and resolved_bin == DEFAULT_WXSEND_BIN
+        and not os.path.exists(resolved_bin)
+    ):
+        detail = "wxsend is macOS-only; use BRIDGE_TRANSPORT=ilink (or onebot) on Windows"
+        return False, detail, {"state": "failed", "detail": detail}
     payload: Dict[str, Any] = {
         "target": item.get("target", ""),
         "display_name": item.get("display_name") or item.get("target", ""),
@@ -317,24 +382,56 @@ class OutboxQueue:
         """Summarize queued, archived, failed counts and drain lock state."""
         locked = False
         if self.lock_path.exists():
-            probe_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-            try:
-                probe_fd = os.open(self.lock_path, probe_flags)
-            except FileNotFoundError:
-                probe_fd = -1
-            if probe_fd >= 0:
-                try:
+            if os.name == "nt":
+                tlock = _get_win_thread_lock(self.lock_path)
+                if not tlock.acquire(blocking=False):
+                    locked = True
+                else:
                     try:
-                        fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except OSError as exc:
-                        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                        probe_flags = os.O_RDWR | getattr(os, "O_BINARY", 0)
+                        try:
+                            probe_fd = os.open(self.lock_path, probe_flags)
+                        except FileNotFoundError:
+                            probe_fd = -1
+                        except PermissionError:
                             locked = True
+                            probe_fd = -1
+                        if probe_fd >= 0:
+                            try:
+                                os.lseek(probe_fd, 0, os.SEEK_SET)
+                                try:
+                                    msvcrt.locking(probe_fd, msvcrt.LK_NBLCK, 1)
+                                except OSError as exc:
+                                    if exc.errno in _LOCK_BUSY_ERRNOS:
+                                        locked = True
+                                    else:
+                                        raise
+                                else:
+                                    os.lseek(probe_fd, 0, os.SEEK_SET)
+                                    msvcrt.locking(probe_fd, msvcrt.LK_UNLCK, 1)
+                            finally:
+                                os.close(probe_fd)
+                    finally:
+                        tlock.release()
+            else:
+                probe_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                try:
+                    probe_fd = os.open(self.lock_path, probe_flags)
+                except FileNotFoundError:
+                    probe_fd = -1
+                if probe_fd >= 0:
+                    try:
+                        try:
+                            fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except OSError as exc:
+                            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                                locked = True
+                            else:
+                                raise
                         else:
-                            raise
-                    else:
-                        fcntl.flock(probe_fd, fcntl.LOCK_UN)
-                finally:
-                    os.close(probe_fd)
+                            fcntl.flock(probe_fd, fcntl.LOCK_UN)
+                    finally:
+                        os.close(probe_fd)
 
         queued_items, malformed_count = self._scan_queue()
         return {
@@ -347,14 +444,45 @@ class OutboxQueue:
             "items": queued_items,
         }
 
-    def _acquire_drain_lock(self) -> int:
+    def _acquire_drain_lock(self) -> Any:
         self._ensure_dirs()
+        if os.name == "nt":
+            tlock = _get_win_thread_lock(self.lock_path)
+            if not tlock.acquire(blocking=False):
+                raise OutboxLockError(f"outbox drain lock busy: {self.lock_path}")
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0)
+            try:
+                fd = os.open(self.lock_path, flags, 0o600)
+            except PermissionError as exc:
+                tlock.release()
+                raise OutboxLockError(f"outbox drain lock busy: {self.lock_path}") from exc
+            except BaseException:
+                tlock.release()
+                raise
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"\0")
+                    os.lseek(fd, 0, os.SEEK_SET)
+            except OSError as exc:
+                os.close(fd)
+                tlock.release()
+                if exc.errno in _LOCK_BUSY_ERRNOS:
+                    raise OutboxLockError(f"outbox drain lock busy: {self.lock_path}") from exc
+                raise
+            except BaseException:
+                os.close(fd)
+                tlock.release()
+                raise
+            return (fd, tlock)
+
         flags = os.O_CREAT | os.O_RDWR
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
         fd = os.open(self.lock_path, flags, 0o600)
         try:
-            os.fchmod(fd, 0o600)
+            _chmod_private_fd(fd)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             os.close(fd)
@@ -366,17 +494,35 @@ class OutboxQueue:
             raise
         return fd
 
+    def _release_drain_lock(self, lock_handle: Any) -> None:
+        if os.name == "nt":
+            fd, tlock = lock_handle
+            try:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                finally:
+                    os.close(fd)
+            finally:
+                tlock.release()
+            return
+
+        try:
+            fcntl.flock(lock_handle, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_handle)
+
     def drain(
         self,
         sender: Optional[Callable[[Dict[str, Any]], Any]] = None,
         bin_path: Optional[str] = None,
         limit: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Drain queued messages under single-drainer flock to archive/ or failed/."""
+        """Drain queued messages under single-drainer lock to archive/ or failed/."""
         if limit is not None and limit < 0:
             raise ValueError("limit must be >= 0")
 
-        lock_fd = self._acquire_drain_lock()
+        lock_handle = self._acquire_drain_lock()
         processed = 0
         succeeded = 0
         failed = 0
@@ -452,10 +598,7 @@ class OutboxQueue:
                         }
                     )
         finally:
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            finally:
-                os.close(lock_fd)
+            self._release_drain_lock(lock_handle)
 
         return {
             "processed": processed,
@@ -470,7 +613,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--base-dir",
         default=os.environ.get("WS_OUTBOX_DIR") or DEFAULT_OUTBOX_DIR,
-        help="Outbox base directory (default: $WS_OUTBOX_DIR or ~/.local/state/wechat-send-bridge/outbox)",
+        help=f"Outbox base directory (default: $WS_OUTBOX_DIR or {DEFAULT_OUTBOX_DIR})",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

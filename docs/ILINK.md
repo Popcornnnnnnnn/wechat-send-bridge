@@ -10,13 +10,36 @@ This document describes the stdlib-only `src/ilink.py` adapter, its host-only al
 
 ## 2. QR Setup & Token Persistence
 
+`src/ilink.py`, `src/bridge.py`, `src/guard.py`, and `src/outbox.py` require **Python 3.9+ stdlib only** and run natively on **macOS, Linux, and Windows** (`wxsend` is macOS-only; use `BRIDGE_TRANSPORT=ilink` or `onebot` on Windows).
+
 1. Start QR login (`GET /ilink/bot/get_bot_qrcode?bot_type=3`):
+
+   **macOS / Linux (bash/zsh):**
    ```bash
    ILINK_TOKEN_FILE=./ilink-token.json python3 src/ilink.py qr-login --open
    ```
+
+   **Windows (PowerShell):**
+   ```powershell
+   $env:ILINK_TOKEN_FILE = ".\ilink-token.json"
+   python src\ilink.py qr-login --open
+   ```
    Pass `--open` to validate the `https://` QR URL and launch it in your default browser automatically, or `--json` for machine-readable NDJSON progress. Or invoke programmatically via `ILinkClient(ILinkConfig(...)).start_qr_login()` and `poll_qr_status()`.
 2. Scan the QR code with the WeChat mobile app and confirm.
-3. On confirmation (`status == "confirmed"`), `ILinkClient` writes the token JSON (`bot_token`, `ilink_bot_id`, `ilink_user_id`, `baseurl`) atomically via `tempfile` + `os.replace` with **`0600`** permissions.
+3. On confirmation (`status == "confirmed"`), `ILinkClient` writes the token JSON (`bot_token`, `ilink_bot_id`, `ilink_user_id`, `baseurl`) atomically via `tempfile` + `os.replace` (with **`0600`** permissions on POSIX).
+4. Start the local bridge and dashboard (`http://127.0.0.1:36060/`):
+
+   **macOS / Linux:**
+   ```bash
+   BRIDGE_TRANSPORT=ilink ILINK_TOKEN_FILE=./ilink-token.json python3 src/bridge.py
+   ```
+
+   **Windows (PowerShell):**
+   ```powershell
+   $env:BRIDGE_TRANSPORT = "ilink"
+   $env:ILINK_TOKEN_FILE = ".\ilink-token.json"
+   python src\bridge.py
+   ```
 
 ### Environment Variables
 
