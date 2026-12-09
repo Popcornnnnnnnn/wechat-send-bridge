@@ -47,7 +47,20 @@ DEFAULT_MAX_REPLY_LEN = 1200
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _TRANSIENT_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
 _TYPING_TICKET_TTL_SECONDS = 3600.0
-_OWNER_COMMANDS = frozenset({"/stats", "/search", "/dossier", "/recalls"})
+_OWNER_COMMANDS = frozenset(
+    {
+        "/help",
+        "/stats",
+        "/unread",
+        "/open-loops",
+        "/loops",
+        "/search",
+        "/find",
+        "/dossier",
+        "/recalls",
+        "/summary",
+    }
+)
 
 # Split sensitive prefix patterns so repository sanitization checks do not trigger on literals.
 _SECRET_PATTERNS = (
@@ -1251,6 +1264,22 @@ def _mcp_get_json(
             exc.close()
 
 
+def _format_help_reply() -> str:
+    return "\n".join(
+        [
+            "iLink Mobile Assistant (read-only):",
+            "- /unread [n] : Unread chats & latest previews",
+            "- /open-loops [days] : Unanswered questions, @mentions & commitments",
+            "- /summary <chat> : Recent recap for a chat or group",
+            "- /find <query> : Hybrid semantic/index search (with chat fallback)",
+            "- /search <query> : Literal chat history search",
+            "- /dossier <name> : Pre-meeting contact brief",
+            "- /recalls [chat] : Preserved recalled messages",
+            "- /stats : Database & shard counts",
+        ]
+    )
+
+
 def _format_stats_reply(
     data: Any, *, extra_secrets: tuple[str, ...] = ()
 ) -> str:
@@ -1292,6 +1321,157 @@ def _format_search_reply(
     return "\n".join(lines)
 
 
+def _format_unread_reply(
+    data: Any, *, extra_secrets: tuple[str, ...] = ()
+) -> str:
+    if isinstance(data, list):
+        sessions = data
+        total_msgs = sum(int(s.get("unread_count") or 0) for s in sessions if isinstance(s, dict))
+    elif isinstance(data, dict):
+        sessions = data.get("unread_sessions") or []
+        total_msgs = int(data.get("total_unread_messages") or 0)
+    else:
+        return "Unread: unexpected response."
+
+    if not isinstance(sessions, list) or not sessions:
+        return "Unread: all caught up (0 unread chats)."
+
+    lines = [f"Unread ({len(sessions)} chats, {total_msgs} msgs):"]
+    for sess in sessions[:6]:
+        if not isinstance(sess, dict):
+            continue
+        name = sanitize_preview(
+            str(sess.get("display_name") or sess.get("username") or "unknown"),
+            max_len=36,
+            extra_secrets=extra_secrets,
+        )
+        cnt = int(sess.get("unread_count") or 0)
+        recent = sess.get("recent_messages") or []
+        preview = ""
+        if isinstance(recent, list) and recent and isinstance(recent[-1], dict):
+            preview = sanitize_preview(
+                str(recent[-1].get("content") or ""),
+                max_len=70,
+                extra_secrets=extra_secrets,
+            )
+        elif sess.get("summary"):
+            preview = sanitize_preview(
+                str(sess.get("summary") or ""),
+                max_len=70,
+                extra_secrets=extra_secrets,
+            )
+        suffix = f" | {preview}" if preview else ""
+        lines.append(f"- {name} ({cnt}){suffix}")
+    return "\n".join(lines)
+
+
+def _format_open_loops_reply(
+    data: Any, *, extra_secrets: tuple[str, ...] = ()
+) -> str:
+    if not isinstance(data, dict):
+        return "Open loops: unexpected response."
+    items = data.get("items") or []
+    summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
+    if not isinstance(items, list) or not items:
+        win = data.get("window_days", 14)
+        return f"Open loops ({win}d): none pending."
+
+    total = int(summary.get("total") or len(items))
+    q_cnt = int(summary.get("unanswered_questions") or 0)
+    m_cnt = int(summary.get("group_mentions") or 0)
+    c_cnt = int(summary.get("my_commitments") or 0) + int(summary.get("their_commitments") or 0)
+    lines = [f"Open loops ({total}: {q_cnt}Q / {m_cnt}@ / {c_cnt}C):"]
+    for item in items[:5]:
+        if not isinstance(item, dict):
+            continue
+        kind = sanitize_preview(str(item.get("kind") or "loop"), max_len=20, extra_secrets=extra_secrets)
+        sess = sanitize_preview(
+            str(item.get("session_display_name") or item.get("session") or ""),
+            max_len=28,
+            extra_secrets=extra_secrets,
+        )
+        speaker = sanitize_preview(
+            str(item.get("speaker") or ""),
+            max_len=24,
+            extra_secrets=extra_secrets,
+        )
+        text = sanitize_preview(
+            str(item.get("text") or ""),
+            max_len=90,
+            extra_secrets=extra_secrets,
+        )
+        who = f"{sess}/{speaker}" if (sess and speaker and sess != speaker) else (sess or speaker)
+        lines.append(f"- [{kind}] {who}: {text}")
+    return "\n".join(lines)
+
+
+def _format_find_reply(
+    query: str,
+    data: Any,
+    *,
+    fallback_used: bool = False,
+    extra_secrets: tuple[str, ...] = (),
+) -> str:
+    if fallback_used:
+        return _format_search_reply(query, data, extra_secrets=extra_secrets)
+    safe_query = sanitize_preview(query, max_len=60, extra_secrets=extra_secrets)
+    items = data.get("results", []) if isinstance(data, dict) else []
+    if not isinstance(items, list) or not items:
+        return f'Find "{safe_query}": no matches found.'
+    mode = str(data.get("mode") or "index") if isinstance(data, dict) else "index"
+    lines = [f'Find "{safe_query}" ({mode}, {len(items)} shown):']
+    for item in items[:5]:
+        if not isinstance(item, dict):
+            continue
+        kind = sanitize_preview(str(item.get("source_kind") or "idx"), max_len=16, extra_secrets=extra_secrets)
+        title = sanitize_preview(
+            str(item.get("title") or item.get("session") or ""),
+            max_len=36,
+            extra_secrets=extra_secrets,
+        )
+        body = sanitize_preview(
+            str(item.get("text") or item.get("content") or ""),
+            max_len=120,
+            extra_secrets=extra_secrets,
+        )
+        head = f"{title}: " if title else ""
+        lines.append(f"- [{kind}] {head}{body}")
+    return "\n".join(lines)
+
+
+def _format_summary_reply(
+    session_label: str,
+    data: Any,
+    *,
+    extra_secrets: tuple[str, ...] = (),
+) -> str:
+    safe_label = sanitize_preview(session_label, max_len=48, extra_secrets=extra_secrets)
+    msgs = data.get("messages", []) if isinstance(data, dict) else []
+    if not isinstance(msgs, list) or not msgs:
+        return f'Summary "{safe_label}": no recent messages.'
+    total = int(data.get("total") or len(msgs)) if isinstance(data, dict) else len(msgs)
+    recent = msgs[-6:]
+    lines = [f'Summary: {safe_label} ({len(recent)}/{total} shown):']
+    for msg in recent:
+        if not isinstance(msg, dict):
+            continue
+        ts = str(msg.get("time") or msg.get("create_time") or "").strip()
+        short_ts = ts[-8:] if len(ts) >= 8 else ts
+        sender = sanitize_preview(
+            str(msg.get("sender") or msg.get("sender_wxid") or "unknown"),
+            max_len=28,
+            extra_secrets=extra_secrets,
+        )
+        body = sanitize_preview(
+            str(msg.get("content") or ""),
+            max_len=90,
+            extra_secrets=extra_secrets,
+        )
+        prefix = f"[{short_ts}] " if short_ts else ""
+        lines.append(f"- {prefix}{sender}: {body}")
+    return "\n".join(lines)
+
+
 def _format_dossier_reply(
     name: str, data: Any, *, extra_secrets: tuple[str, ...] = ()
 ) -> str:
@@ -1302,22 +1482,28 @@ def _format_dossier_reply(
         return f'Dossier "{safe_name}": no matching contact found.'
     contact = data.get("contact") if isinstance(data.get("contact"), dict) else {}
     rel = data.get("relationship") if isinstance(data.get("relationship"), dict) else {}
+    contact_id = str(contact.get("username") or contact.get("wxid") or "").strip()
     display = sanitize_preview(
         str(
             contact.get("remark")
+            or contact.get("nick_name")
             or contact.get("nickname")
             or contact.get("display_name")
-            or contact.get("wxid")
+            or contact_id
             or safe_name
         ),
         max_len=60,
         extra_secrets=extra_secrets,
     )
+    shared_groups = data.get("shared_groups")
+    group_cnt = rel.get("shared_group_count")
+    if group_cnt is None and isinstance(shared_groups, list):
+        group_cnt = len(shared_groups)
     lines = [
-        f"Dossier: {display} ({contact.get('wxid', '')})",
+        f"Dossier: {display} ({contact_id})",
         f"Window: {data.get('window_days', 90)}d | "
         f"DMs: {rel.get('dm_count', 0)} | "
-        f"Shared groups: {rel.get('shared_group_count', 0)}",
+        f"Shared groups: {group_cnt or 0}",
     ]
     dms = data.get("direct_messages")
     if isinstance(dms, list) and dms:
@@ -1325,7 +1511,7 @@ def _format_dossier_reply(
         for msg in dms[-3:]:
             if isinstance(msg, dict):
                 sender = sanitize_preview(
-                    str(msg.get("sender") or ""),
+                    str(msg.get("sender") or msg.get("sender_name") or ""),
                     max_len=40,
                     extra_secrets=extra_secrets,
                 )
@@ -1340,9 +1526,23 @@ def _format_dossier_reply(
         lines.append(f"Recalls: {len(recalls)} recorded")
     loops = data.get("open_loops")
     if isinstance(loops, dict):
-        pending = loops.get("unanswered") or loops.get("items") or []
-        if isinstance(pending, list) and pending:
-            lines.append(f"Open loops: {len(pending)}")
+        unanswered = loops.get("unanswered_questions") or loops.get("unanswered") or loops.get("items") or []
+        commitments = loops.get("commitments") or []
+        combined: list[dict[str, Any]] = []
+        if isinstance(unanswered, list):
+            combined.extend(it for it in unanswered if isinstance(it, dict))
+        if isinstance(commitments, list):
+            combined.extend(it for it in commitments if isinstance(it, dict))
+        if combined:
+            lines.append(f"Open loops ({len(combined)}):")
+            for item in combined[:2]:
+                snippet = sanitize_preview(
+                    str(item.get("text") or ""),
+                    max_len=80,
+                    extra_secrets=extra_secrets,
+                )
+                if snippet:
+                    lines.append(f"- {snippet}")
     return "\n".join(lines)
 
 
@@ -1385,7 +1585,7 @@ def handle_owner_command(
     context_token: Optional[str] = None,
     send_reply: bool = True,
 ) -> dict[str, Any]:
-    """Execute an owner-only mobile MCP query (/stats, /search, /dossier, /recalls).
+    """Execute an owner-only mobile MCP query (/help, /unread, /open-loops, /summary, /find, /stats, /search, /dossier, /recalls).
 
     Enforces strict allowlist verification before reading MCP data and routes
     the bounded, secret-redacted response through `SendGuard`.
@@ -1422,12 +1622,57 @@ def handle_owner_command(
 
     reply_text: str
     try:
-        if cmd == "/stats":
+        if cmd == "/help":
+            reply_text = _format_help_reply()
+        elif cmd == "/stats":
             code, payload = _mcp_get_json(config, "/api/stats")
             if code != 200:
                 reply_text = f"MCP /api/stats failed: HTTP {code}"
             else:
                 reply_text = _format_stats_reply(payload, extra_secrets=secrets_to_strip)
+        elif cmd == "/unread":
+            eff_lim = 10
+            if arg:
+                try:
+                    eff_lim = max(1, min(int(arg), 15))
+                except ValueError:
+                    eff_lim = 0
+            if eff_lim <= 0:
+                reply_text = "Usage: /unread [limit]"
+            else:
+                code, payload = _mcp_get_json(
+                    config,
+                    f"/api/unread?limit={eff_lim}&preview_messages=2&compact=true",
+                )
+                if code == 404:
+                    reply_text = "Unread endpoint (/api/unread) is not available on local MCP API."
+                elif code != 200:
+                    reply_text = f"MCP /api/unread failed: HTTP {code}"
+                else:
+                    reply_text = _format_unread_reply(
+                        payload, extra_secrets=secrets_to_strip
+                    )
+        elif cmd in ("/open-loops", "/loops"):
+            eff_days = 14
+            if arg:
+                try:
+                    eff_days = max(1, min(int(arg), 90))
+                except ValueError:
+                    eff_days = 0
+            if eff_days <= 0:
+                reply_text = f"Usage: {cmd} [days]"
+            else:
+                code, payload = _mcp_get_json(
+                    config, f"/api/open-loops?days={eff_days}&limit=10"
+                )
+                if code == 404:
+                    reply_text = "Open loops endpoint (/api/open-loops) is not available on local MCP API."
+                elif code != 200:
+                    reply_text = f"MCP /api/open-loops failed: HTTP {code}"
+                else:
+                    reply_text = _format_open_loops_reply(
+                        payload, extra_secrets=secrets_to_strip
+                    )
         elif cmd == "/search":
             if not arg:
                 reply_text = "Usage: /search <query>"
@@ -1440,6 +1685,81 @@ def handle_owner_command(
                     reply_text = _format_search_reply(
                         arg, payload, extra_secrets=secrets_to_strip
                     )
+        elif cmd == "/find":
+            if not arg:
+                reply_text = "Usage: /find <query>"
+            else:
+                q = urllib.parse.quote(arg)
+                code, payload = _mcp_get_json(
+                    config, f"/api/index/search?q={q}&mode=hybrid&limit=8"
+                )
+                idx_results = payload.get("results") if isinstance(payload, dict) else None
+                need_fallback = (
+                    code == 404
+                    or (
+                        code == 200
+                        and isinstance(payload, dict)
+                        and (not payload.get("available", True) or not idx_results)
+                    )
+                )
+                if need_fallback:
+                    fb_code, fb_payload = _mcp_get_json(config, f"/api/search?q={q}&limit=8")
+                    if fb_code != 200:
+                        reply_text = f"MCP /api/search failed: HTTP {fb_code}"
+                    else:
+                        reply_text = _format_find_reply(
+                            arg, fb_payload, fallback_used=True, extra_secrets=secrets_to_strip
+                        )
+                elif code != 200:
+                    reply_text = f"MCP /api/index/search failed: HTTP {code}"
+                else:
+                    reply_text = _format_find_reply(
+                        arg, payload, fallback_used=False, extra_secrets=secrets_to_strip
+                    )
+        elif cmd == "/summary":
+            if not arg:
+                reply_text = "Usage: /summary <chat>"
+            else:
+                q = urllib.parse.quote(arg)
+                r_code, r_payload = _mcp_get_json(
+                    config, f"/api/sessions/resolve?q={q}&limit=3"
+                )
+                if r_code != 200 or not isinstance(r_payload, dict):
+                    reply_text = f"MCP /api/sessions/resolve failed: HTTP {r_code}"
+                elif not r_payload.get("found"):
+                    safe_arg = sanitize_preview(arg, max_len=48, extra_secrets=secrets_to_strip)
+                    reply_text = f'Summary "{safe_arg}": no matching session found.'
+                elif r_payload.get("ambiguous") and not r_payload.get("session"):
+                    cands = r_payload.get("candidates") or []
+                    cand_lines = ["Multiple matching chats; specify name or id:"]
+                    for c in cands[:3]:
+                        if isinstance(c, dict):
+                            cname = sanitize_preview(
+                                str(c.get("display_name") or c.get("username") or ""),
+                                max_len=40,
+                                extra_secrets=secrets_to_strip,
+                            )
+                            cuser = sanitize_preview(
+                                str(c.get("username") or ""),
+                                max_len=40,
+                                extra_secrets=secrets_to_strip,
+                            )
+                            cand_lines.append(f"- {cname} ({cuser})")
+                    reply_text = "\n".join(cand_lines)
+                else:
+                    target_sess = str(r_payload.get("session") or arg)
+                    disp_label = str(r_payload.get("display_name") or target_sess)
+                    sess_q = urllib.parse.quote(target_sess, safe="")
+                    m_code, m_payload = _mcp_get_json(
+                        config,
+                        f"/api/chats/{sess_q}/messages?latest=true&limit=15&compact=true",
+                    )
+                    if m_code != 200:
+                        reply_text = f"MCP /api/chats/.../messages failed: HTTP {m_code}"
+                    else:
+                        reply_text = _format_summary_reply(
+                            disp_label, m_payload, extra_secrets=secrets_to_strip
+                        )
         elif cmd == "/dossier":
             if not arg:
                 reply_text = "Usage: /dossier <name>"

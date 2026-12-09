@@ -6,7 +6,7 @@ This document describes the stdlib-only `src/ilink.py` adapter, its host-only al
 
 - **1:1 bot chat & push only:** Tencent's official iLink / ClawBot gateway (`https://ilinkai.weixin.qq.com`) delivers 1:1 bot messages (`getupdates`) and bot replies (`sendmessage` with `context_token` + `sendtyping`).
 - **No direct group history or Moments access:** iLink **cannot** read your local WeChat desktop group history, Moments (`朋友圈`), Favorites, or encrypted local databases.
-- **Loopback pairing for read queries:** Mobile owner queries (`/stats`, `/search`, `/dossier`, `/recalls`) work only by querying a separately running local `wechat-mcp` REST server bound to a loopback address (`ILINK_MCP_API_URL`).
+- **Loopback pairing for read queries:** Mobile owner queries (`/help`, `/unread`, `/open-loops`, `/summary`, `/find`, `/stats`, `/search`, `/dossier`, `/recalls`) work only by querying a separately running local `wechat-mcp` REST server bound to a loopback address (`ILINK_MCP_API_URL`).
 
 ## 2. QR Setup & Token Persistence
 
@@ -51,6 +51,11 @@ Once an owner `sender_id` is in the approved allowlist (via `ALLOWED_TARGETS` or
 
 | Command | Local MCP Query | Notes |
 | --- | --- | --- |
+| `/help` | — | Lists available owner-only mobile assistant commands |
+| `/unread [n]` | `GET /api/unread?limit=n&preview_messages=2` | Returns unread chats count and latest message snippets |
+| `/open-loops [days]` | `GET /api/open-loops?days=14&limit=10` | Alias: `/loops`; lists unanswered questions, `@mentions`, and commitments |
+| `/summary <chat>` | `GET /api/sessions/resolve` + `GET /api/chats/<session>/messages` | Resolves DM/group cleanly and formats recent messages |
+| `/find <query>` | `GET /api/index/search?mode=hybrid` | Hybrid semantic + FTS5 search; falls back to `/api/search` cleanly |
 | `/stats` | `GET /api/stats` | Returns chat, message, contact, and shard counts |
 | `/search <query>` | `GET /api/search?q=...&limit=10` | Returns top bounded snippet matches |
 | `/dossier <name>` | `GET /api/dossier/<name>?days=90&max_messages=20` | Returns contact summary, DM/group counts, recalls, and open loops |

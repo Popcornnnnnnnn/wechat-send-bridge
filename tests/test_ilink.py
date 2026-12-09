@@ -257,6 +257,108 @@ class _MockMcpServer:
                         },
                     )
                     return
+                if parsed.path == "/api/unread":
+                    self._send_json(
+                        200,
+                        {
+                            "total_unread_messages": 3,
+                            "unread_sessions": [
+                                {
+                                    "username": "contact_alice",
+                                    "display_name": "Alice",
+                                    "unread_count": 3,
+                                    "recent_messages": [
+                                        {"sender": "Alice", "content": "Are you free at 4pm?"}
+                                    ],
+                                }
+                            ],
+                        },
+                    )
+                    return
+                if parsed.path == "/api/open-loops":
+                    self._send_json(
+                        200,
+                        {
+                            "window_days": 14,
+                            "items": [
+                                {
+                                    "kind": "unanswered_question",
+                                    "session_display_name": "Alice",
+                                    "speaker": "Alice",
+                                    "text": "Can you send the invoice?",
+                                }
+                            ],
+                            "summary": {
+                                "total": 1,
+                                "unanswered_questions": 1,
+                                "group_mentions": 0,
+                                "my_commitments": 0,
+                                "their_commitments": 0,
+                            },
+                        },
+                    )
+                    return
+                if parsed.path == "/api/index/search":
+                    q = urllib.parse.parse_qs(parsed.query).get("q", [""])[0]
+                    if q == "fallback_only":
+                        self._send_json(200, {"available": True, "results": []})
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "available": True,
+                            "mode": "hybrid",
+                            "results": [
+                                {
+                                    "source_kind": "file",
+                                    "title": "Budget.pdf",
+                                    "text": f"Semantic match for {q}",
+                                }
+                            ],
+                        },
+                    )
+                    return
+                if parsed.path == "/api/sessions/resolve":
+                    q = urllib.parse.parse_qs(parsed.query).get("q", [""])[0]
+                    if q == "ambig":
+                        self._send_json(
+                            200,
+                            {
+                                "found": True,
+                                "ambiguous": True,
+                                "session": None,
+                                "candidates": [
+                                    {"username": "u_a", "display_name": "Design Group A"},
+                                    {"username": "u_b", "display_name": "Design Group B"},
+                                ],
+                            },
+                        )
+                        return
+                    if q == "missing":
+                        self._send_json(200, {"found": False, "ambiguous": False, "candidates": []})
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "found": True,
+                            "ambiguous": False,
+                            "session": "group_eng@chatroom",
+                            "display_name": "Eng Team",
+                        },
+                    )
+                    return
+                if parsed.path == "/api/chats/group_eng%40chatroom/messages":
+                    self._send_json(
+                        200,
+                        {
+                            "total": 42,
+                            "messages": [
+                                {"time": "2026-12-09 09:00", "sender": "Alice", "content": "Ship v0.6.0 today"},
+                                {"time": "2026-12-09 09:05", "sender": "Bob", "content": "PR is green"},
+                            ],
+                        },
+                    )
+                    return
                 self._send_json(404, {"detail": "not found"})
 
         self._srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -1088,6 +1190,152 @@ class TestILink(unittest.TestCase):
         finally:
             mock_ilink.qr_img_url = orig_qr_url
             mock_ilink.close()
+
+    def test_owner_mobile_assistant_v2_commands_and_dossier_schema(self) -> None:
+        mcp_tok = "tok_" + "assistant_v2"
+        mock_mcp = _MockMcpServer(mcp_tok)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                db_path = Path(tmp) / "assistant.sqlite"
+                cfg = ILinkConfig(mcp_api_url=mock_mcp.base_url, mcp_api_token=mcp_tok)
+                guard = SendGuard(
+                    GuardConfig(
+                        allowed_targets=("owner@im.wechat",),
+                        require_allowlist=True,
+                        state_file=str(db_path),
+                    )
+                )
+                try:
+                    # /help works offline without touching MCP
+                    r_help = handle_owner_command(
+                        "owner@im.wechat",
+                        "/help",
+                        config=cfg,
+                        guard=guard,
+                        send_reply=False,
+                    )
+                    self.assertTrue(r_help["handled"])
+                    self.assertIn("/open-loops", r_help["reply"])
+                    self.assertIn("/unread", r_help["reply"])
+                    self.assertIn("/summary", r_help["reply"])
+                    self.assertIn("/find", r_help["reply"])
+
+                    # /unread
+                    r_unread = handle_owner_command(
+                        "owner@im.wechat",
+                        "/unread 5",
+                        config=cfg,
+                        guard=guard,
+                        send_reply=False,
+                    )
+                    self.assertTrue(r_unread["handled"])
+                    self.assertIn("Unread (1 chats, 3 msgs)", r_unread["reply"])
+                    self.assertIn("Alice (3)", r_unread["reply"])
+
+                    # /open-loops and alias /loops
+                    for cmd_text in ("/open-loops 7", "/loops"):
+                        r_loops = handle_owner_command(
+                            "owner@im.wechat",
+                            cmd_text,
+                            config=cfg,
+                            guard=guard,
+                            send_reply=False,
+                        )
+                        self.assertTrue(r_loops["handled"])
+                        self.assertIn("Can you send the invoice?", r_loops["reply"])
+
+                    # /find uses /api/index/search and falls back to /api/search when empty
+                    r_find = handle_owner_command(
+                        "owner@im.wechat",
+                        "/find roadmap",
+                        config=cfg,
+                        guard=guard,
+                        send_reply=False,
+                    )
+                    self.assertIn("[file] Budget.pdf: Semantic match for roadmap", r_find["reply"])
+
+                    r_find_fb = handle_owner_command(
+                        "owner@im.wechat",
+                        "/find fallback_only",
+                        config=cfg,
+                        guard=guard,
+                        send_reply=False,
+                    )
+                    self.assertIn("Match for fallback_only", r_find_fb["reply"])
+                    self.assertIn("[REDACTED]", r_find_fb["reply"])
+
+                    # /summary handles resolved, ambiguous, and missing
+                    r_sum = handle_owner_command(
+                        "owner@im.wechat",
+                        "/summary Eng",
+                        config=cfg,
+                        guard=guard,
+                        send_reply=False,
+                    )
+                    self.assertIn("Summary: Eng Team", r_sum["reply"])
+                    self.assertIn("Ship v0.6.0 today", r_sum["reply"])
+
+                    r_ambig = handle_owner_command(
+                        "owner@im.wechat",
+                        "/summary ambig",
+                        config=cfg,
+                        guard=guard,
+                        send_reply=False,
+                    )
+                    self.assertIn("Multiple matching chats", r_ambig["reply"])
+                    self.assertIn("Design Group A", r_ambig["reply"])
+
+                    r_missing = handle_owner_command(
+                        "owner@im.wechat",
+                        "/summary missing",
+                        config=cfg,
+                        guard=guard,
+                        send_reply=False,
+                    )
+                    self.assertIn("no matching session found", r_missing["reply"])
+
+                    # Unknown unallowlisted sender still cannot invoke new commands
+                    for blocked_cmd in ("/unread", "/open-loops", "/summary Eng", "/find test"):
+                        r_blk = handle_owner_command(
+                            "unapproved@im.wechat",
+                            blocked_cmd,
+                            config=cfg,
+                            guard=guard,
+                            send_reply=False,
+                        )
+                        self.assertFalse(r_blk["handled"])
+                        self.assertFalse(r_blk["authorized"])
+                finally:
+                    guard.close()
+
+            # _format_dossier_reply supports both wechat-mcp real schema and legacy keys
+            from ilink import _format_dossier_reply
+
+            real_payload = {
+                "found": True,
+                "window_days": 30,
+                "contact": {
+                    "username": "contact_real_01",
+                    "nick_name": "RealBob",
+                    "display_name": "BobDisplay",
+                },
+                "relationship": {"dm_count": 9},
+                "shared_groups": [{"username": "room1"}, {"username": "room2"}],
+                "direct_messages": [
+                    {"time": "12:00", "sender_name": "RealBob", "content": "check deck"}
+                ],
+                "open_loops": {
+                    "unanswered_questions": [{"text": "When is demo?"}],
+                    "commitments": [{"text": "I will send slides"}],
+                },
+            }
+            formatted = _format_dossier_reply("Bob", real_payload)
+            self.assertIn("Dossier: RealBob (contact_real_01)", formatted)
+            self.assertIn("Shared groups: 2", formatted)
+            self.assertIn("Open loops (2):", formatted)
+            self.assertIn("When is demo?", formatted)
+        finally:
+            mock_mcp.close()
 
 
 if __name__ == "__main__":
