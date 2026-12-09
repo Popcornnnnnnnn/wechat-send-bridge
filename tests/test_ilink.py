@@ -244,25 +244,32 @@ class _MockMcpServer:
                     )
                     return
                 if parsed.path == "/api/recalls":
-                    self._send_json(
-                        200,
+                    qs_rec = urllib.parse.parse_qs(parsed.query)
+                    chat_f = (qs_rec.get("chatroom") or [""])[0]
+                    rec_rows = [
                         {
-                            "recalls": [
-                                {
-                                    "time": "2026-01-02 09:30",
-                                    "sender": "Bob",
-                                    "content": "withdrawn note",
-                                }
-                            ]
+                            "time": "2026-01-02 09:30",
+                            "session": "room_alpha@chatroom",
+                            "sender": "Bob",
+                            "content": "withdrawn note",
                         },
-                    )
+                        {
+                            "time": "2026-01-02 09:31",
+                            "session": "room_beta@chatroom",
+                            "sender": "Eve",
+                            "content": "other room secret",
+                        },
+                    ]
+                    if chat_f:
+                        rec_rows = [r for r in rec_rows if chat_f in r["session"]]
+                    self._send_json(200, {"recalls": rec_rows})
                     return
                 if parsed.path == "/api/unread":
                     self._send_json(
                         200,
                         {
                             "total_unread_messages": 3,
-                            "unread_sessions": [
+                            "sessions": [
                                 {
                                     "username": "contact_alice",
                                     "display_name": "Alice",
@@ -1231,6 +1238,18 @@ class TestILink(unittest.TestCase):
                     self.assertTrue(r_unread["handled"])
                     self.assertIn("Unread (1 chats, 3 msgs)", r_unread["reply"])
                     self.assertIn("Alice (3)", r_unread["reply"])
+
+                    # /recalls <chat> passes chatroom= filter and excludes unrelated rooms
+                    r_rec_flt = handle_owner_command(
+                        "owner@im.wechat",
+                        "/recalls room_alpha@chatroom",
+                        config=cfg,
+                        guard=guard,
+                        send_reply=False,
+                    )
+                    self.assertTrue(r_rec_flt["handled"])
+                    self.assertIn("withdrawn note", r_rec_flt["reply"])
+                    self.assertNotIn("other room secret", r_rec_flt["reply"])
 
                     # /open-loops and alias /loops
                     for cmd_text in ("/open-loops 7", "/loops"):
