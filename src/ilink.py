@@ -1328,7 +1328,7 @@ def _format_unread_reply(
         sessions = data
         total_msgs = sum(int(s.get("unread_count") or 0) for s in sessions if isinstance(s, dict))
     elif isinstance(data, dict):
-        sessions = data.get("unread_sessions") or []
+        sessions = data.get("sessions") or data.get("unread_sessions") or []
         total_msgs = int(data.get("total_unread_messages") or 0)
     else:
         return "Unread: unexpected response."
@@ -1777,7 +1777,7 @@ def handle_owner_command(
         else:  # /recalls
             qs = "?limit=10"
             if arg:
-                qs += f"&session={urllib.parse.quote(arg)}"
+                qs += f"&chatroom={urllib.parse.quote(arg)}"
             code, payload = _mcp_get_json(config, f"/api/recalls{qs}")
             if code == 404:
                 reply_text = "Recalls endpoint (/api/recalls) is not available on local MCP API."
