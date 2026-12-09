@@ -29,6 +29,8 @@ import math
 import os
 import queue
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -53,7 +55,12 @@ TOKEN = os.environ.get("ONEBOT_TOKEN", "")
 SEND_API = os.environ.get("ONEBOT_SEND_API", "http://127.0.0.1:58080/send_private_msg")
 SELF_WXID = os.environ.get("SELF_WXID", "")
 LISTEN = os.environ.get("BRIDGE_LISTEN", "127.0.0.1:36060")
-LOG = os.environ.get("BRIDGE_LOG", "/tmp/autoreply.log")
+_DEFAULT_LOG = (
+    os.path.join(tempfile.gettempdir(), "autoreply.log")
+    if sys.platform == "win32"
+    else "/tmp/autoreply.log"
+)
+LOG = os.environ.get("BRIDGE_LOG", _DEFAULT_LOG)
 RULES_FILE = os.environ.get(
     "BRIDGE_RULES", os.path.join(_HERE, "autoreply-rules.json")
 )
@@ -61,7 +68,8 @@ REPLY_PREFIX = os.environ.get("REPLY_PREFIX", "auto:")
 ENABLE_SELF_ECHO = os.environ.get("ENABLE_SELF_ECHO", "0") == "1"
 BRIDGE_TRANSPORT = os.environ.get("BRIDGE_TRANSPORT", "onebot").strip().lower() or "onebot"
 BRIDGE_SEND_MODE = os.environ.get("BRIDGE_SEND_MODE", "send").strip().lower() or "send"
-WXSEND_BIN = os.environ.get("WXSEND_BIN", os.path.join(_REPO_ROOT, "wxsend"))
+_DEFAULT_WXSEND_BIN = os.path.join(_REPO_ROOT, "wxsend")
+WXSEND_BIN = os.environ.get("WXSEND_BIN", _DEFAULT_WXSEND_BIN)
 MAX_REQUEST_BYTES = 1_048_576
 _SEND_MODES = ("send", "stage")
 
@@ -205,6 +213,15 @@ class WxSendTransport:
         *,
         draft_only: bool = False,
     ) -> tuple[bool, str]:
+        if (
+            sys.platform == "win32"
+            and self.bin_path == _DEFAULT_WXSEND_BIN
+            and not os.path.exists(self.bin_path)
+        ):
+            return (
+                False,
+                "wxsend is macOS-only; use BRIDGE_TRANSPORT=ilink or BRIDGE_TRANSPORT=onebot on Windows",
+            )
         req_obj: dict[str, Any] = {
             "target": target,
             "display_name": display_name or target,
@@ -424,8 +441,10 @@ class BridgeApp:
             self.ilink_store = ILinkStore(self.ilink_config.state_db_path)
 
         if ilink_client is not None:
+            self._owns_ilink_client = False
             self.ilink_client: Optional[ILinkClient] = ilink_client
         else:
+            self._owns_ilink_client = False
             self.ilink_client = None
 
         if sender is not None:
@@ -447,6 +466,7 @@ class BridgeApp:
             )
             if transport_name == "ilink":
                 if self.ilink_client is None:
+                    self._owns_ilink_client = True
                     self.ilink_client = ILinkClient(
                         self.ilink_config, store=self.ilink_store
                     )
@@ -456,6 +476,7 @@ class BridgeApp:
             self.transport_name = transport_name
 
         if start_ilink_poller and self.ilink_client is None:
+            self._owns_ilink_client = True
             self.ilink_client = ILinkClient(
                 self.ilink_config, store=self.ilink_store
             )
@@ -588,10 +609,21 @@ class BridgeApp:
             self._ilink_thread.join(timeout=timeout)
         ilink_alive = self._ilink_thread is not None and self._ilink_thread.is_alive()
         worker_alive = self._worker is not None and self._worker.is_alive()
+        if self._owns_ilink_client and self.ilink_client is not None and not ilink_alive:
+            self.ilink_client.close()
         if self._owns_ilink_store and not ilink_alive:
             self.ilink_store.close()
         if self._owns_guard and not (ilink_alive or worker_alive):
             self.guard.close()
+
+    def close(self, timeout: float = 2.0) -> None:
+        self.shutdown(timeout=timeout)
+
+    def __enter__(self) -> BridgeApp:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.shutdown()
 
     def _worker_loop(self) -> None:
         while not self._stop_event.is_set():

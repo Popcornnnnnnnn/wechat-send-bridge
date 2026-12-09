@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Popcornnnnnnnn/wechat-send-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Popcornnnnnnnn/wechat-send-bridge/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform: macOS](https://img.shields.io/badge/platform-macOS-lightgrey)](https://www.apple.com/macos/)
+[![Platform: macOS | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20(iLink)-lightgrey)](docs/ILINK.md)
 
 把 AI Agent 的「发消息」动作落到微信上的最小桥接层。**不改微信二进制、不注入、不模拟协议。**
 
@@ -22,10 +22,10 @@
 | 组件 | 作用 | 是否碰微信进程 |
 | --- | --- | --- |
 | `wxsend` | macOS 原生小程序，用 CGEvent + Accessibility 驱动**官方**微信 UI：Header 预检 / AX 侧边栏 / Vision OCR 侧边栏直点 / 搜索选会话 → OCR/AX 校验标题 → 粘贴文本或隔离目录发文件/暂存草稿 → `flock` 串行锁 | 只发合成键鼠与读 AX，不注入 |
-| `outbox` (`src/outbox.py`) | 零外部依赖的本地 JSON 出站队列（`queue/`、`archive/`、`failed/`，`0700`/`0600` 权限与单消费者 `flock`），支持草稿暂存与附件校验 | 不碰，按序调用 `wxsend json` |
-| `guard` (`src/guard.py`) | 零外部依赖（Python 3.9+ stdlib + SQLite）的出站安全闸门：白名单、频控配额、去重/防群发、静默时段、熔断器、人工审批队列 | 不碰 |
-| `bridge` (`src/bridge.py`) | 本地 HTTP 桥 + 拟人延迟工作线程 + 实时看板，支持 `onebot`、`wxsend`、`ilink` 及 `stage` 草稿模式 | 不碰，只调发送接口 |
-| `ilink` (`src/ilink.py`) | 官方微信 ClawBot / iLink Bot HTTP 客户端、主机端隔离白名单锁与移动端只读查询指令（需本地 MCP loopback API） | 不碰桌面进程，仅走官方 Bot API |
+| `outbox` (`src/outbox.py`) | 零外部依赖的本地 JSON 出站队列（`queue/`、`archive/`、`failed/`，POSIX 下 `0700`/`0600` 权限，支持跨平台单消费者锁），支持草稿暂存与附件校验 | 不碰，按序调用 `wxsend json` 或自定义 sender |
+| `guard` (`src/guard.py`) | 零外部依赖（Python 3.9+ stdlib + SQLite）的出站安全闸门：白名单、频控配额、去重/防群发、静默时段、熔断器、人工审批队列（macOS / Linux / Windows） | 不碰 |
+| `bridge` (`src/bridge.py`) | 本地 HTTP 桥 + 拟人延迟工作线程 + 实时看板，支持 `onebot`、`wxsend`（macOS）、`ilink`（跨平台）及 `stage` 草稿模式 | 不碰，只调发送接口 |
+| `ilink` (`src/ilink.py`) | 官方微信 ClawBot / iLink Bot HTTP 客户端、主机端隔离白名单锁与移动端只读查询指令（需本地 MCP loopback API，macOS / Linux / Windows 通用） | 不碰桌面进程，仅走官方 Bot API |
 
 ## 它不是什么
 
@@ -41,11 +41,33 @@
 
 ## 安装
 
+### macOS（完整功能：含 `wxsend` 与 `ilink`）
+
 ```bash
 make                      # 编译 ./wxsend（含 Vision OCR）
 chmod +x wxsend           # 给终端授予「辅助功能」和「屏幕录制」权限
 ./wxsend bounds           # 能打印窗口矩形就说明通了
 make test && make sanitize
+```
+
+### Windows（PowerShell，零第三方依赖：支持 `ilink`、`onebot`、`guard`、`outbox`、`bridge`）
+
+> `wxsend` 仅支持 macOS（依赖 AppKit / Accessibility / Vision）；Windows 上无需编译，使用 Python 3.9+ 标准库即可直接运行官方 `ilink` Bot、`onebot` 传输、`SendGuard`、`OutboxQueue` 与本地 HTTP 看板。
+
+```powershell
+# 1. 官方 iLink Bot 扫码登录（自动校验 https:// 并在默认浏览器打开二维码）
+$env:ILINK_TOKEN_FILE = ".\ilink-token.json"
+python src\ilink.py qr-login --open
+
+# 2. 启动本地 Bridge + SendGuard 看板（默认监听 http://127.0.0.1:36060/）
+$env:BRIDGE_TRANSPORT = "ilink"
+$env:ILINK_TOKEN_FILE = ".\ilink-token.json"
+$env:BRIDGE_STATE_FILE = ".\bridge-state.sqlite"
+python src\bridge.py
+
+# 运行跨平台单元测试（自动跳过仅限 macOS 的 wxsend 二进制测试）
+$env:PYTHONPATH = "src"
+python -W default -B -m unittest discover -s tests -p "test_*.py" -v
 ```
 
 ## 用法

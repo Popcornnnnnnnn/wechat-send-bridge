@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import stat
@@ -8,15 +7,78 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Iterator
+from unittest import mock
+
+if os.name == "nt":
+    import msvcrt
+
+    fcntl = None  # type: ignore[assignment]
+else:
+    import fcntl
+
+    msvcrt = None  # type: ignore[assignment]
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WXSEND_BIN = REPO_ROOT / "wxsend"
 OUTBOX_SCRIPT = REPO_ROOT / "src" / "outbox.py"
 
 sys.path.insert(0, str(REPO_ROOT / "src"))
+import outbox as outbox_mod  # noqa: E402
 from outbox import MAX_ATTACHMENTS_BYTES, OutboxLockError, OutboxQueue  # noqa: E402
+
+
+def _write_fake_wxsend(dir_path: Path, name: str, py_body: str) -> Path:
+    if os.name == "nt":
+        py_path = dir_path / f"{name}.py"
+        py_path.write_text(py_body, encoding="utf-8")
+        cmd_path = dir_path / f"{name}.cmd"
+        cmd_path.write_text(
+            f'@echo off\r\n"{sys.executable}" "{py_path}" %*\r\nexit /b %ERRORLEVEL%\r\n',
+            encoding="utf-8",
+        )
+        return cmd_path
+    script_path = dir_path / f"{name}.py"
+    script_path.write_text("#!/usr/bin/env python3\n" + py_body, encoding="utf-8")
+    script_path.chmod(0o755)
+    return script_path
+
+
+def _try_symlink(link_path: Path, target: Path) -> bool:
+    try:
+        link_path.symlink_to(target)
+        return True
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+            return False
+        raise
+
+
+@contextmanager
+def _hold_external_lock(lock_path: Path) -> Iterator[None]:
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        if os.name == "nt":
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+                os.lseek(fd, 0, os.SEEK_SET)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        try:
+            if os.name == "nt":
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def _ensure_wxsend_built() -> Path:
@@ -51,8 +113,9 @@ class TestOutboxQueue(unittest.TestCase):
             attachment.write_text("hello attachment", encoding="utf-8")
 
             q = OutboxQueue(base)
-            for d in (q.base_dir, q.queue_dir, q.archive_dir, q.failed_dir):
-                self.assertEqual(stat.S_IMODE(d.stat().st_mode), 0o700)
+            if os.name != "nt":
+                for d in (q.base_dir, q.queue_dir, q.archive_dir, q.failed_dir):
+                    self.assertEqual(stat.S_IMODE(d.stat().st_mode), 0o700)
 
             item = q.enqueue(
                 target="filehelper",
@@ -64,7 +127,8 @@ class TestOutboxQueue(unittest.TestCase):
             )
             queued_files = list(q.queue_dir.glob("*.json"))
             self.assertEqual(len(queued_files), 1)
-            self.assertEqual(stat.S_IMODE(queued_files[0].stat().st_mode), 0o600)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(queued_files[0].stat().st_mode), 0o600)
 
             listed = q.list_queue()
             self.assertEqual(len(listed), 1)
@@ -87,15 +151,16 @@ class TestOutboxQueue(unittest.TestCase):
             empty_file = Path(tmp) / "empty.txt"
             empty_file.write_bytes(b"")
             sym_file = Path(tmp) / "sym.txt"
-            sym_file.symlink_to(real_file)
+            has_symlink = _try_symlink(sym_file, real_file)
             sub_dir = Path(tmp) / "folder"
             sub_dir.mkdir()
 
             with self.assertRaises(ValueError):
                 q.enqueue("filehelper", "hi", attachments=[str(empty_file)])
 
-            with self.assertRaises(ValueError):
-                q.enqueue("filehelper", "hi", attachments=[str(sym_file)])
+            if has_symlink:
+                with self.assertRaises(ValueError):
+                    q.enqueue("filehelper", "hi", attachments=[str(sym_file)])
 
             with self.assertRaises(ValueError):
                 q.enqueue("filehelper", "hi", attachments=[str(Path(tmp) / "missing.txt")])
@@ -145,7 +210,8 @@ class TestOutboxQueue(unittest.TestCase):
 
             archived_sent = json.loads((q.archive_dir / f"{item_sent['id']}.json").read_text("utf-8"))
             self.assertEqual(archived_sent["status"], "sent")
-            self.assertEqual(stat.S_IMODE((q.archive_dir / f"{item_sent['id']}.json").stat().st_mode), 0o600)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE((q.archive_dir / f"{item_sent['id']}.json").stat().st_mode), 0o600)
 
             archived_staged = json.loads((q.archive_dir / f"{item_staged['id']}.json").read_text("utf-8"))
             self.assertEqual(archived_staged["status"], "staged")
@@ -153,7 +219,8 @@ class TestOutboxQueue(unittest.TestCase):
             failed_item = json.loads((q.failed_dir / f"{item_fail['id']}.json").read_text("utf-8"))
             self.assertEqual(failed_item["status"], "failed")
             self.assertEqual(failed_item["error"], "header mismatch")
-            self.assertEqual(stat.S_IMODE((q.failed_dir / f"{item_fail['id']}.json").stat().st_mode), 0o600)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE((q.failed_dir / f"{item_fail['id']}.json").stat().st_mode), 0o600)
 
     def test_drain_limit_corrupted_json_and_three_arg_sender(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -190,7 +257,7 @@ class TestOutboxQueue(unittest.TestCase):
             (q.queue_dir / "bad-syntax.json").write_text("{broken", encoding="utf-8")
             (q.queue_dir / "bad-list.json").write_text("[1, 2, 3]", encoding="utf-8")
             # Dangling symlink inside queue_dir triggers FileNotFoundError/OSError on read_text
-            (q.queue_dir / "dangling.json").symlink_to(Path(tmp) / "nonexistent.json")
+            _try_symlink(q.queue_dir / "dangling.json", Path(tmp) / "nonexistent.json")
 
             listed = q.list_queue()
             self.assertEqual([x["id"] for x in listed], [good["id"]])
@@ -210,16 +277,14 @@ class TestOutboxQueue(unittest.TestCase):
             data["mode"] = "stage"
             item_path.write_text(json.dumps(data), encoding="utf-8")
 
-            fake_bin = Path(tmp) / "fake_wxsend_mode.py"
-            fake_bin.write_text(
-                "#!/usr/bin/env python3\n"
+            fake_bin = _write_fake_wxsend(
+                Path(tmp),
+                "fake_wxsend_mode",
                 "import json, sys\n"
                 "req = json.loads(sys.stdin.read())\n"
                 "assert req.get('mode') == 'stage'\n"
                 "print(json.dumps({'state': 'staged', 'target': req['target'], 'verify_method': 'ax'}))\n",
-                encoding="utf-8",
             )
-            fake_bin.chmod(0o755)
 
             summary = q.drain(bin_path=str(fake_bin))
             self.assertEqual(summary["succeeded"], 1)
@@ -246,16 +311,14 @@ class TestOutboxQueue(unittest.TestCase):
             q = OutboxQueue(Path(tmp) / "outbox")
             item = q.enqueue("filehelper", "via script", display_name="File Transfer", draft_only=True)
 
-            fake_bin = Path(tmp) / "fake_wxsend.py"
-            fake_bin.write_text(
-                "#!/usr/bin/env python3\n"
+            fake_bin = _write_fake_wxsend(
+                Path(tmp),
+                "fake_wxsend",
                 "import json, sys\n"
                 "req = json.loads(sys.stdin.read())\n"
                 "assert req.get('draft_only') is True\n"
                 "print(json.dumps({'state': 'staged', 'target': req['target'], 'verify_method': 'ax'}))\n",
-                encoding="utf-8",
             )
-            fake_bin.chmod(0o755)
 
             summary = q.drain(bin_path=str(fake_bin))
             self.assertEqual(summary["succeeded"], 1)
@@ -265,9 +328,7 @@ class TestOutboxQueue(unittest.TestCase):
 
             # Enqueue another item, hold drain.lock externally, verify lock contention.
             q.enqueue("filehelper", "blocked by lock")
-            held_fd = os.open(q.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-            try:
-                fcntl.flock(held_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with _hold_external_lock(q.lock_path):
                 self.assertTrue(q.status()["locked"])
                 with self.assertRaises(OutboxLockError):
                     q.drain(bin_path=str(fake_bin))
@@ -280,9 +341,8 @@ class TestOutboxQueue(unittest.TestCase):
                 )
                 self.assertEqual(cli_proc.returncode, 8)
                 self.assertEqual(len(q.list_queue()), 1)
-            finally:
-                fcntl.flock(held_fd, fcntl.LOCK_UN)
-                os.close(held_fd)
+
+            self.assertFalse(q.status()["locked"])
 
     def test_outbox_cli_enqueue_list_status_drain(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -314,22 +374,22 @@ class TestOutboxQueue(unittest.TestCase):
             bad_sym = Path(tmp) / "bad-link.txt"
             target_file = Path(tmp) / "target.txt"
             target_file.write_text("ok", encoding="utf-8")
-            bad_sym.symlink_to(target_file)
-            bad_enq = subprocess.run(
-                [
-                    sys.executable,
-                    str(OUTBOX_SCRIPT),
-                    "enqueue",
-                    "--target",
-                    "filehelper",
-                    "--attachment",
-                    str(bad_sym),
-                ],
-                capture_output=True,
-                text=True,
-                env=env,
-            )
-            self.assertEqual(bad_enq.returncode, 2)
+            if _try_symlink(bad_sym, target_file):
+                bad_enq = subprocess.run(
+                    [
+                        sys.executable,
+                        str(OUTBOX_SCRIPT),
+                        "enqueue",
+                        "--target",
+                        "filehelper",
+                        "--attachment",
+                        str(bad_sym),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                self.assertEqual(bad_enq.returncode, 2)
 
             listed = subprocess.run(
                 [sys.executable, str(OUTBOX_SCRIPT), "list"],
@@ -349,7 +409,51 @@ class TestOutboxQueue(unittest.TestCase):
             )
             self.assertEqual(json.loads(status_proc.stdout)["queued"], 1)
 
+    def test_in_process_drain_lock_contention_and_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            q = OutboxQueue(Path(tmp) / "outbox")
+            q.enqueue("filehelper", "locked test")
+            self.assertFalse(q.status()["locked"])
 
+            handle = q._acquire_drain_lock()
+            try:
+                self.assertTrue(q.status()["locked"])
+                with self.assertRaises(OutboxLockError):
+                    q.drain(sender=lambda _item: (True, "sent"))
+            finally:
+                q._release_drain_lock(handle)
+
+            self.assertFalse(q.status()["locked"])
+            summary = q.drain(sender=lambda _item: (True, "sent"))
+            self.assertEqual(summary["succeeded"], 1)
+
+    def test_windows_default_outbox_dir_and_missing_wxsend_hint(self) -> None:
+        with mock.patch.object(outbox_mod.sys, "platform", "win32"):
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": r"C:\LocalData"}, clear=False):
+                self.assertEqual(
+                    outbox_mod._default_outbox_dir(),
+                    os.path.join(r"C:\LocalData", "wechat-send-bridge", "outbox"),
+                )
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": ""}, clear=False):
+                self.assertEqual(
+                    outbox_mod._default_outbox_dir(),
+                    os.path.join("~", "AppData", "Local", "wechat-send-bridge", "outbox"),
+                )
+
+            with (
+                mock.patch.dict(os.environ, {"WXSEND_BIN": ""}, clear=False),
+                mock.patch.object(outbox_mod.os.path, "exists", return_value=False),
+            ):
+                ok, detail, result = outbox_mod._run_wxsend_json(
+                    {"target": "filehelper", "body": "hello"}
+                )
+            self.assertFalse(ok)
+            self.assertIn("wxsend is macOS-only", detail)
+            self.assertIn("BRIDGE_TRANSPORT=ilink", detail)
+            self.assertEqual(result["state"], "failed")
+
+
+@unittest.skipUnless(sys.platform == "darwin", "wxsend binary is macOS-only")
 class TestWxsendCLIValidation(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:

@@ -35,7 +35,7 @@ class TestSanitization(unittest.TestCase):
             for name in files:
                 path = Path(root) / name
                 rel = path.relative_to(REPO_ROOT)
-                if rel.as_posix() in ("wxsend", ".git"):
+                if rel.as_posix() in ("wxsend", "wxsend.exe", ".git"):
                     continue
                 if path.suffix in (".sqlite", ".sqlite-wal", ".sqlite-shm", ".pyc"):
                     continue
@@ -45,7 +45,7 @@ class TestSanitization(unittest.TestCase):
                     continue
                 for lineno, line in enumerate(text.splitlines(), 1):
                     if SENSITIVE_RE.search(line):
-                        matches.append(f"{rel}:{lineno}")
+                        matches.append(f"{rel.as_posix()}:{lineno}")
         self.assertEqual(matches, [], f"Sensitive pattern matched: {matches}")
 
     def test_no_prohibited_tracked_files(self) -> None:
@@ -54,6 +54,8 @@ class TestSanitization(unittest.TestCase):
             cwd=REPO_ROOT,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
         )
         bad = [
@@ -81,7 +83,7 @@ class TestSanitization(unittest.TestCase):
                             continue
                         if rel.as_posix() == "tests/test_sanitization.py":
                             continue
-                        hits.append(f"{rel}:{lineno}")
+                        hits.append(f"{rel.as_posix()}:{lineno}")
         self.assertEqual(hits, [], f"Absolute safety claim found: {hits}")
 
     def test_sensitive_regex_catches_broadened_patterns(self) -> None:

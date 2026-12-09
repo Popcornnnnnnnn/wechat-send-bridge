@@ -465,8 +465,9 @@ class TestILink(unittest.TestCase):
 
                     self.assertTrue(client.is_authenticated)
                     self.assertTrue(token_path.is_file())
-                    self.assertEqual(stat.S_IMODE(os.stat(token_path).st_mode), 0o600)
-                    self.assertEqual(stat.S_IMODE(os.stat(db_path).st_mode), 0o600)
+                    if os.name != "nt":
+                        self.assertEqual(stat.S_IMODE(os.stat(token_path).st_mode), 0o600)
+                        self.assertEqual(stat.S_IMODE(os.stat(db_path).st_mode), 0o600)
 
                     # Cursor advancement & context_token caching
                     mock.updates_batches.append(
@@ -1043,7 +1044,13 @@ class TestILink(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_qr_open_url(bad_url)
 
-        # CLI argument validation returns exit codes cleanly (never raises SystemExit)
+        # CLI argument validation & --help return exit codes cleanly (never raises SystemExit)
+        with mock.patch("sys.stdout", io.StringIO()) as help_out:
+            self.assertEqual(ilink_main(["--help"]), 0)
+            self.assertIn("qr-login", help_out.getvalue())
+            self.assertEqual(ilink_main(["-h"]), 0)
+            self.assertEqual(ilink_main(["qr-login", "--help"]), 0)
+
         with mock.patch("sys.stderr", io.StringIO()):
             self.assertEqual(ilink_main(["qr-login", "--bogus"]), 2)
             self.assertEqual(ilink_main(["qr-login", "--js"]), 2)
@@ -1097,10 +1104,43 @@ class TestILink(unittest.TestCase):
                 self.assertEqual(out.count("QR login status: wait"), 2)  # wait[31m and wait differ cleanly without ESC
                 self.assertEqual(out.count("QR login status: scaned"), 2)
                 self.assertEqual(out.count("QR login status: confirmed"), 1)
-                self.assertIn("BRIDGE_TRANSPORT=ilink", out)
+                if ilink_mod.sys.platform == "win32":
+                    self.assertIn('$env:BRIDGE_TRANSPORT="ilink"', out)
+                    self.assertIn(r"python src\bridge.py", out)
+                else:
+                    self.assertIn("BRIDGE_TRANSPORT=ilink", out)
                 self.assertNotIn(mock_ilink.issued_token, out)
                 self.assertNotIn(mock_ilink.issued_token, stderr_buf.getvalue())
                 self.assertTrue(tok1.exists())
+
+                # Verify Windows PowerShell next-step hint explicitly (cross-platform test)
+                stdout_win = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, env1, clear=False),
+                    mock.patch.object(ilink_mod, "time", _make_time_stub()),
+                    mock.patch.object(
+                        ILinkClient,
+                        "start_qr_login",
+                        return_value={
+                            "qrcode": "qr-abc-123",
+                            "qrcode_img_content": "https://ilink.invalid/qr/qr-abc-123",
+                        },
+                    ),
+                    mock.patch.object(
+                        ILinkClient,
+                        "poll_qr_status",
+                        return_value={"status": "confirmed"},
+                    ),
+                    mock.patch.object(ilink_mod.sys, "platform", "win32"),
+                    mock.patch("sys.stdout", stdout_win),
+                ):
+                    rc_win = ilink_main(["qr-login"])
+                self.assertEqual(rc_win, 0)
+                win_out = stdout_win.getvalue()
+                self.assertIn('$env:BRIDGE_TRANSPORT="ilink";', win_out)
+                self.assertIn(f'$env:ILINK_TOKEN_FILE="{tok1}";', win_out)
+                self.assertIn(r"python src\bridge.py", win_out)
+                self.assertNotIn("python3 src/bridge.py", win_out)
 
                 # Verify deduplication on identical human status lines
                 mock_ilink.qr_polls = 0

@@ -262,6 +262,7 @@ class SendGuard:
         self._local_time_fn = local_time_fn
         self._rng = rng if rng is not None else random.Random()
         self._lock = threading.RLock()
+        self._closed = False
         self._quiet_span = parse_quiet_hours(self.config.quiet_hours)
 
         state_file = self.config.state_file
@@ -281,12 +282,17 @@ class SendGuard:
                 check_same_thread=False,
                 isolation_level=None,
             )
-            os.chmod(path, 0o600)
+            if os.name != "nt":
+                os.chmod(path, 0o600)
 
-        self._init_db()
+        try:
+            self._init_db()
+        except BaseException:
+            self.close()
+            raise
 
     def _chmod_db_files(self) -> None:
-        if self._db_path is None:
+        if os.name == "nt" or self._db_path is None:
             return
         for suffix in ("", "-wal", "-shm"):
             candidate = Path(str(self._db_path) + suffix)
@@ -379,7 +385,9 @@ class SendGuard:
 
     def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            if not self._closed:
+                self._closed = True
+                self._conn.close()
 
     def __enter__(self) -> SendGuard:
         return self
