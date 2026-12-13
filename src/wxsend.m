@@ -346,39 +346,149 @@ static void releaseGuiLock(int fd) {
 
 // ---------- Window lookup & activation ----------
 
-// Find the main WeChat window (owner "Weixin"/"WeChat", layer 0, largest).
+static BOOL findAXMainWindowForPid(pid_t targetPid, CGRect *rectOut) {
+  if (targetPid <= 0 || !AXIsProcessTrusted()) return NO;
+  AXUIElementRef app = AXUIElementCreateApplication(targetPid);
+  if (!app) return NO;
+  CFTypeRef winsVal = NULL;
+  AXError err = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &winsVal);
+  CFRelease(app);
+  if (err != kAXErrorSuccess || !winsVal || CFGetTypeID(winsVal) != CFArrayGetTypeID()) {
+    if (winsVal) CFRelease(winsVal);
+    return NO;
+  }
+  NSArray *wins = (__bridge_transfer NSArray *)winsVal;
+  BOOL found = NO;
+  double bestArea = 0.0;
+  CGRect best = CGRectZero;
+  for (id item in wins) {
+    AXUIElementRef w = (__bridge AXUIElementRef)item;
+    CFTypeRef minVal = NULL;
+    if (AXUIElementCopyAttributeValue(w, kAXMinimizedAttribute, &minVal) == kAXErrorSuccess && minVal) {
+      BOOL isMin = (CFGetTypeID(minVal) == CFBooleanGetTypeID()) && CFBooleanGetValue((CFBooleanRef)minVal);
+      CFRelease(minVal);
+      if (isMin) continue;
+    }
+    CFTypeRef subVal = NULL;
+    if (AXUIElementCopyAttributeValue(w, kAXSubroleAttribute, &subVal) == kAXErrorSuccess && subVal) {
+      NSString *sub = (CFGetTypeID(subVal) == CFStringGetTypeID()) ? (__bridge NSString *)subVal : nil;
+      BOOL isStandard = !sub.length || [sub isEqualToString:@"AXStandardWindow"];
+      CFRelease(subVal);
+      if (!isStandard) continue;
+    }
+    CFTypeRef posVal = NULL, sizeVal = NULL;
+    CGPoint pt = CGPointZero;
+    CGSize sz = CGSizeZero;
+    BOOL hasPos = (AXUIElementCopyAttributeValue(w, kAXPositionAttribute, &posVal) == kAXErrorSuccess &&
+                   posVal && CFGetTypeID(posVal) == AXValueGetTypeID() &&
+                   AXValueGetValue((AXValueRef)posVal, kAXValueCGPointType, &pt));
+    if (posVal) CFRelease(posVal);
+    BOOL hasSize = (AXUIElementCopyAttributeValue(w, kAXSizeAttribute, &sizeVal) == kAXErrorSuccess &&
+                    sizeVal && CFGetTypeID(sizeVal) == AXValueGetTypeID() &&
+                    AXValueGetValue((AXValueRef)sizeVal, kAXValueCGSizeType, &sz));
+    if (sizeVal) CFRelease(sizeVal);
+    if (!hasPos || !hasSize || sz.width < 400.0 || sz.height < 300.0) continue;
+    double area = sz.width * sz.height;
+    if (area > bestArea) {
+      bestArea = area;
+      best = CGRectMake(pt.x, pt.y, sz.width, sz.height);
+      found = YES;
+    }
+  }
+  if (found && rectOut) *rectOut = best;
+  return found;
+}
+
+static BOOL resolveRequestedTargetPid(pid_t *targetPidOut, BOOL *explicitOut) {
+  if (explicitOut) *explicitOut = NO;
+  if (targetPidOut) *targetPidOut = 0;
+  int envPid = envInt("WS_PID", 0);
+  if (envPid > 0) {
+    if (explicitOut) *explicitOut = YES;
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)envPid];
+    if (!app || app.terminated) return NO;
+    if (targetPidOut) *targetPidOut = (pid_t)envPid;
+    return YES;
+  }
+  NSString *bundleId = envString("WS_BUNDLE_ID", @"");
+  if (bundleId.length > 0) {
+    if (explicitOut) *explicitOut = YES;
+    NSArray<NSRunningApplication *> *apps =
+        [NSRunningApplication runningApplicationsWithBundleIdentifier:bundleId];
+    NSMutableArray<NSRunningApplication *> *alive = [NSMutableArray array];
+    for (NSRunningApplication *a in apps) {
+      if (!a.terminated) [alive addObject:a];
+    }
+    if (alive.count != 1) return NO;
+    if (targetPidOut) *targetPidOut = alive[0].processIdentifier;
+    return YES;
+  }
+  return YES;
+}
+
+// Find the main WeChat window (owner "Weixin"/"WeChat", layer 0, largest; supports WS_PID/WS_BUNDLE_ID & AX fallback).
 static int findWeChat(CGRect *rect, pid_t *pid, int *widOut) {
+  pid_t targetPid = 0;
+  BOOL hasExplicitTarget = NO;
+  if (!resolveRequestedTargetPid(&targetPid, &hasExplicitTarget)) {
+    return 0;
+  }
+
   CFArrayRef list = CGWindowListCopyWindowInfo(
       kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
-  if (!list) return 0;
   int found = 0;
   double bestArea = 0;
   CGRect best = CGRectZero;
   pid_t bestPid = 0;
   int bestWid = 0;
-  for (CFIndex i = 0; i < CFArrayGetCount(list); i++) {
-    NSDictionary *d = (__bridge NSDictionary *)CFArrayGetValueAtIndex(list, i);
-    NSString *owner = d[(__bridge id)kCGWindowOwnerName];
-    if (!owner) continue;
-    if (!([owner isEqualToString:@"Weixin"] || [owner isEqualToString:@"WeChat"] ||
-          [owner containsString:@"WeChat"] || [owner containsString:@"Weixin"]))
-      continue;
-    NSNumber *layer = d[(__bridge id)kCGWindowLayer];
-    if (layer && layer.intValue != 0) continue;
-    CGRect r;
-    if (!CGRectMakeWithDictionaryRepresentation(
-            (__bridge CFDictionaryRef)d[(__bridge id)kCGWindowBounds], &r))
-      continue;
-    double area = r.size.width * r.size.height;
-    if (area > bestArea) {
-      bestArea = area;
-      best = r;
-      bestPid = (pid_t)[d[(__bridge id)kCGWindowOwnerPID] intValue];
-      bestWid = (int)[d[(__bridge id)kCGWindowNumber] intValue];
+  if (list) {
+    for (CFIndex i = 0; i < CFArrayGetCount(list); i++) {
+      NSDictionary *d = (__bridge NSDictionary *)CFArrayGetValueAtIndex(list, i);
+      pid_t wpid = (pid_t)[d[(__bridge id)kCGWindowOwnerPID] intValue];
+      if (hasExplicitTarget) {
+        if (wpid != targetPid) continue;
+      } else {
+        NSString *owner = d[(__bridge id)kCGWindowOwnerName];
+        if (!owner) continue;
+        if (!([owner isEqualToString:@"Weixin"] || [owner isEqualToString:@"WeChat"] ||
+              [owner containsString:@"WeChat"] || [owner containsString:@"Weixin"]))
+          continue;
+      }
+      NSNumber *layer = d[(__bridge id)kCGWindowLayer];
+      if (layer && layer.intValue != 0) continue;
+      CGRect r;
+      if (!CGRectMakeWithDictionaryRepresentation(
+              (__bridge CFDictionaryRef)d[(__bridge id)kCGWindowBounds], &r))
+        continue;
+      if (r.size.width < 400.0 || r.size.height < 300.0) continue;
+      double area = r.size.width * r.size.height;
+      if (area > bestArea) {
+        bestArea = area;
+        best = r;
+        bestPid = wpid;
+        bestWid = (int)[d[(__bridge id)kCGWindowNumber] intValue];
+        found = 1;
+      }
+    }
+    CFRelease(list);
+  }
+  if (!found) {
+    pid_t axPid = targetPid;
+    if (!hasExplicitTarget) {
+      NSArray<NSRunningApplication *> *apps =
+          [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.tencent.xinWeChat"];
+      if (apps.count == 1 && !apps[0].terminated) {
+        axPid = apps[0].processIdentifier;
+      }
+    }
+    CGRect axRect = CGRectZero;
+    if (axPid > 0 && findAXMainWindowForPid(axPid, &axRect)) {
+      best = axRect;
+      bestPid = axPid;
+      bestWid = 0;
       found = 1;
     }
   }
-  CFRelease(list);
   if (found) {
     *rect = best;
     *pid = bestPid;
@@ -391,14 +501,27 @@ static void activateApp(pid_t pid) {
   NSRunningApplication *app =
       [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
   if (!app) return;
-  if (@available(macOS 14.0, *)) {
-    [app activateWithOptions:0];
-  } else {
+  if (AXIsProcessTrusted()) {
+    AXUIElementRef axApp = AXUIElementCreateApplication(pid);
+    if (axApp) {
+      AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute, kCFBooleanTrue);
+      CFTypeRef winsVal = NULL;
+      if (AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute, &winsVal) == kAXErrorSuccess &&
+          winsVal && CFGetTypeID(winsVal) == CFArrayGetTypeID()) {
+        NSArray *wins = (__bridge_transfer NSArray *)winsVal;
+        for (id item in wins) {
+          AXUIElementPerformAction((__bridge AXUIElementRef)item, kAXRaiseAction);
+        }
+      } else if (winsVal) {
+        CFRelease(winsVal);
+      }
+      CFRelease(axApp);
+    }
+  }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+  [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
 #pragma clang diagnostic pop
-  }
 }
 
 // ---------- Title normalization & matching ----------
@@ -903,7 +1026,7 @@ static BOOL imageHasVisibleVariance(CGImageRef img) {
   CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
   CGContextRef ctx = CGBitmapContextCreate(
       buf, sampleW, sampleH, 8, bytesPerRow, cs,
-      kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+      (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
   CGColorSpaceRelease(cs);
   if (!ctx) {
     free(buf);
@@ -938,12 +1061,84 @@ static BOOL imageHasVisibleVariance(CGImageRef img) {
   return (spanR > 2 || spanG > 2 || spanB > 2);
 }
 
+static CGImageRef captureScreenRectRegion(CGRect screenRect, NSString *regionLabel,
+                                          NSString **errOut) {
+  NSString *tmpPath = createTempPngPath();
+  if (!tmpPath) {
+    if (errOut) *errOut = @"failed to allocate temporary screenshot path";
+    return NULL;
+  }
+  NSString *rectArg = [NSString stringWithFormat:@"%.0f,%.0f,%.0f,%.0f",
+                                                 floor(screenRect.origin.x),
+                                                 floor(screenRect.origin.y),
+                                                 ceil(screenRect.size.width),
+                                                 ceil(screenRect.size.height)];
+  NSTask *task = [[NSTask alloc] init];
+  task.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/screencapture"];
+  task.arguments = @[@"-x", @"-R", rectArg, tmpPath];
+  task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+  NSPipe *errPipe = [NSPipe pipe];
+  task.standardError = errPipe;
+  NSError *launchErr = nil;
+  if (![task launchAndReturnError:&launchErr]) {
+    if (errOut) {
+      *errOut = [NSString stringWithFormat:@"screencapture -R launch failed: %@",
+                                           launchErr.localizedDescription ?: @"unknown"];
+    }
+    unlink(tmpPath.fileSystemRepresentation);
+    return NULL;
+  }
+  NSData *errData = [[errPipe fileHandleForReading] readDataToEndOfFile];
+  [task waitUntilExit];
+  NSString *scErr = [[[NSString alloc] initWithData:errData encoding:NSUTF8StringEncoding]
+      stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+  if (task.terminationStatus != 0) {
+    if (errOut) {
+      *errOut = [NSString stringWithFormat:@"screencapture -R failed (exit %d%@)",
+                                           task.terminationStatus,
+                                           scErr.length ? [NSString stringWithFormat:@": %@", scErr] : @""];
+    }
+    unlink(tmpPath.fileSystemRepresentation);
+    return NULL;
+  }
+  NSData *pngData = [NSData dataWithContentsOfFile:tmpPath];
+  unlink(tmpPath.fileSystemRepresentation);
+  NSDictionary *imgOpts = @{(__bridge id)kCGImageSourceShouldCacheImmediately: @YES};
+  CGImageSourceRef src = pngData.length ? CGImageSourceCreateWithData((__bridge CFDataRef)pngData, NULL) : NULL;
+  CGImageRef img = src ? CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)imgOpts) : NULL;
+  if (src) CFRelease(src);
+  NSString *label = regionLabel.length ? regionLabel : @"window";
+  if (!img) {
+    if (errOut) *errOut = [NSString stringWithFormat:@"screen region capture returned empty %@ image", label];
+    return NULL;
+  }
+  if (!imageHasVisibleVariance(img)) {
+    CGImageRelease(img);
+    if (errOut) *errOut = [NSString stringWithFormat:@"captured %@ image is blank/uniform", label];
+    return NULL;
+  }
+  return img;
+}
+
 static CGImageRef captureWindowRegion(int wid, CGRect winRect, CGRect regionPts,
                                       NSString *regionLabel, CGRect *clampedPtsOut,
                                       NSString **errOut) {
   if (winRect.size.width <= 0.0 || winRect.size.height <= 0.0) {
     if (errOut) *errOut = @"invalid WeChat window bounds";
     return NULL;
+  }
+
+  double cx = fmax(0.0, fmin(regionPts.origin.x, fmax(0.0, winRect.size.width - 1.0)));
+  double cy = fmax(0.0, fmin(regionPts.origin.y, fmax(0.0, winRect.size.height - 1.0)));
+  double cw = fmax(1.0, fmin(regionPts.size.width, winRect.size.width - cx));
+  double ch = fmax(1.0, fmin(regionPts.size.height, winRect.size.height - cy));
+  if (clampedPtsOut) {
+    *clampedPtsOut = CGRectMake(cx, cy, cw, ch);
+  }
+
+  if (wid <= 0) {
+    CGRect screenRect = CGRectMake(winRect.origin.x + cx, winRect.origin.y + cy, cw, ch);
+    return captureScreenRectRegion(screenRect, regionLabel, errOut);
   }
 
   NSString *tmpPath = createTempPngPath();
@@ -973,26 +1168,28 @@ static CGImageRef captureWindowRegion(int wid, CGRect winRect, CGRect regionPts,
       stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 
   if (task.terminationStatus != 0) {
-    if (errOut) {
+    unlink(tmpPath.fileSystemRepresentation);
+    CGRect screenRect = CGRectMake(winRect.origin.x + cx, winRect.origin.y + cy, cw, ch);
+    CGImageRef fallback = captureScreenRectRegion(screenRect, regionLabel, errOut);
+    if (fallback) return fallback;
+    if (errOut && (!*errOut || !(*errOut).length)) {
       *errOut = [NSString stringWithFormat:@"screencapture failed (exit %d%@) — check Screen Recording permission",
                                            task.terminationStatus,
                                            scErr.length ? [NSString stringWithFormat:@": %@", scErr] : @""];
     }
-    unlink(tmpPath.fileSystemRepresentation);
     return NULL;
   }
 
-  NSURL *url = [NSURL fileURLWithPath:tmpPath];
-  CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
-  CGImageRef fullImg = src ? CGImageSourceCreateImageAtIndex(src, 0, NULL) : NULL;
-  if (src) CFRelease(src);
+  NSData *pngData = [NSData dataWithContentsOfFile:tmpPath];
   unlink(tmpPath.fileSystemRepresentation);
+  NSDictionary *imgOpts = @{(__bridge id)kCGImageSourceShouldCacheImmediately: @YES};
+  CGImageSourceRef src = pngData.length ? CGImageSourceCreateWithData((__bridge CFDataRef)pngData, NULL) : NULL;
+  CGImageRef fullImg = src ? CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)imgOpts) : NULL;
+  if (src) CFRelease(src);
 
   if (!fullImg) {
-    if (errOut) {
-      *errOut = @"window capture returned empty image — check Screen Recording permission";
-    }
-    return NULL;
+    CGRect screenRect = CGRectMake(winRect.origin.x + cx, winRect.origin.y + cy, cw, ch);
+    return captureScreenRectRegion(screenRect, regionLabel, errOut);
   }
 
   size_t imgW = CGImageGetWidth(fullImg);
@@ -1000,35 +1197,21 @@ static CGImageRef captureWindowRegion(int wid, CGRect winRect, CGRect regionPts,
   double sx = (double)imgW / winRect.size.width;
   double sy = (double)imgH / winRect.size.height;
 
-  double cx = fmax(0.0, fmin(regionPts.origin.x, fmax(0.0, winRect.size.width - 1.0)));
-  double cy = fmax(0.0, fmin(regionPts.origin.y, fmax(0.0, winRect.size.height - 1.0)));
-  double cw = fmax(1.0, fmin(regionPts.size.width, winRect.size.width - cx));
-  double ch = fmax(1.0, fmin(regionPts.size.height, winRect.size.height - cy));
-  if (clampedPtsOut) {
-    *clampedPtsOut = CGRectMake(cx, cy, cw, ch);
-  }
-
   CGRect cropPx = CGRectIntersection(
       CGRectMake(cx * sx, cy * sy, cw * sx, ch * sy),
       CGRectMake(0.0, 0.0, (double)imgW, (double)imgH));
   CGImageRef cropped = CGRectIsEmpty(cropPx) ? NULL : CGImageCreateWithImageInRect(fullImg, cropPx);
   CGImageRelease(fullImg);
 
-  NSString *label = regionLabel.length ? regionLabel : @"window";
   if (!cropped) {
-    if (errOut) {
-      *errOut = [NSString stringWithFormat:@"failed to crop chat %@ region", label];
-    }
-    return NULL;
+    CGRect screenRect = CGRectMake(winRect.origin.x + cx, winRect.origin.y + cy, cw, ch);
+    return captureScreenRectRegion(screenRect, regionLabel, errOut);
   }
 
   if (!imageHasVisibleVariance(cropped)) {
     CGImageRelease(cropped);
-    if (errOut) {
-      *errOut = [NSString stringWithFormat:@"captured %@ image is blank/uniform (non-shareable window)",
-                                           label];
-    }
-    return NULL;
+    CGRect screenRect = CGRectMake(winRect.origin.x + cx, winRect.origin.y + cy, cw, ch);
+    return captureScreenRectRegion(screenRect, regionLabel, errOut);
   }
   return cropped;
 }
