@@ -90,6 +90,7 @@ Stdout on failure (plus diagnostic detail on stderr):
 
 Calibrated for a `1437x986` window (recompute after resizing with `wxsend bounds`):
 
+- Process targeting (optional, fail-closed for multi-instance setups): `WS_PID` (explicit WeChat PID; verified to be a WeChat/Weixin process or matching `WS_BUNDLE_ID`) and `WS_BUNDLE_ID` (exact bundle identifier; requires a single live matching instance unless paired with `WS_PID`)
 - Titlebar focus click: `WS_TITLEBAR_DX=310`, `WS_TITLEBAR_DY=18` (from window top-left)
 - Search box (when `WS_USE_CMDF=0`): `WS_SEARCH_DX=163`, `WS_SEARCH_DY=22` (from window top-left)
 - Chat header OCR / AX box: `WS_HEADER_DX=310`, `WS_HEADER_DY=8`, `WS_HEADER_W=520`, `WS_HEADER_H=56` (from window top-left)
