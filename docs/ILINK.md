@@ -54,6 +54,7 @@ This document describes the stdlib-only `src/ilink.py` adapter, its host-only al
 | `ILINK_MCP_API_URL` | unset | Local `wechat-mcp` REST base URL (**strictly restricted to `127.0.0.1`, `localhost`, or `[::1]`**) |
 | `ILINK_MCP_API_TOKEN` | empty | Bearer token for `ILINK_MCP_API_URL` |
 | `ILINK_MAX_REPLY_LEN` | `1200` | Maximum reply characters formatted for owner query responses |
+| `ILINK_LANG` | `en` | Owner command reply language (`en` or `zh`); Chinese command aliases (`/帮助`, `/未读`, `/待办`, `/总结`, `/查找`, `/搜索`, `/档案`, `/撤回`, `/统计`) also auto-reply in Chinese |
 | `BRIDGE_SEND_MODE` | `send` | `send` or `stage` (draft-only staging applies to `wxsend`; `ilink` rejects `draft_only=true`) |
 
 ## 3. Host-Only Out-of-Band Allowlist Lock (Prompt-Injection Defense)

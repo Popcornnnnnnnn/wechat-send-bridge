@@ -48,6 +48,37 @@ DEFAULT_MAX_REPLY_LEN = 1200
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _TRANSIENT_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
 _TYPING_TICKET_TTL_SECONDS = 3600.0
+_OWNER_COMMAND_ALIASES: dict[str, str] = {
+    "/帮助": "/help",
+    "/统计": "/stats",
+    "/未读": "/unread",
+    "/待办": "/open-loops",
+    "/跟进": "/open-loops",
+    "/总结": "/summary",
+    "/查找": "/find",
+    "/搜索": "/search",
+    "/档案": "/dossier",
+    "/撤回": "/recalls",
+}
+
+
+def normalize_ilink_lang(value: Optional[str]) -> str:
+    raw = str(value or "").strip().lower().replace("_", "-")
+    if raw.startswith("zh"):
+        return "zh"
+    return "en"
+
+
+def _resolve_owner_command(raw_cmd: str) -> tuple[Optional[str], bool]:
+    """Return `(canonical_cmd, is_chinese_alias)` or `(None, False)`."""
+    if raw_cmd in _OWNER_COMMANDS:
+        return raw_cmd, False
+    mapped = _OWNER_COMMAND_ALIASES.get(raw_cmd)
+    if mapped is not None:
+        return mapped, True
+    return None, False
+
+
 _OWNER_COMMANDS = frozenset(
     {
         "/help",
@@ -269,6 +300,7 @@ class ILinkConfig:
     backoff_base_seconds: float = 0.5
     backoff_max_seconds: float = 30.0
     max_poll_retries: int = 3
+    lang: str = "en"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "base_url", validate_base_url(self.base_url))
@@ -324,6 +356,7 @@ class ILinkConfig:
             self, "backoff_max_seconds", max(0.0, float(self.backoff_max_seconds))
         )
         object.__setattr__(self, "max_poll_retries", max(0, int(self.max_poll_retries)))
+        object.__setattr__(self, "lang", normalize_ilink_lang(self.lang))
 
     @classmethod
     def from_env(cls, environ: Optional[Mapping[str, str]] = None) -> ILinkConfig:
@@ -347,6 +380,8 @@ class ILinkConfig:
             kwargs["max_reply_len"] = int(env["ILINK_MAX_REPLY_LEN"])
         if env.get("ILINK_BOT_TYPE", "").strip():
             kwargs["bot_type"] = env["ILINK_BOT_TYPE"].strip()
+        if env.get("ILINK_LANG", "").strip():
+            kwargs["lang"] = env["ILINK_LANG"].strip()
         return cls(**kwargs)
 
 
@@ -1302,7 +1337,21 @@ def _mcp_get_json(
             exc.close()
 
 
-def _format_help_reply() -> str:
+def _format_help_reply(*, lang: str = "en") -> str:
+    if normalize_ilink_lang(lang) == "zh":
+        return "\n".join(
+            [
+                "微信本地只读助手（支持中英文指令）：",
+                "- /未读 [数量]（/unread）：未读会话与最新消息预览",
+                "- /待办 [天数]（/open-loops）：未回复提问、群内 @ 提及与承诺事项",
+                "- /总结 <会话名>（/summary）：指定单聊或群聊的近期摘要",
+                "- /查找 <关键词>（/find）：混合语义与索引搜索（无索引时自动回退全文）",
+                "- /搜索 <关键词>（/search）：聊天记录精确关键词搜索",
+                "- /档案 <联系人>（/dossier）：联系人会前简报与互动概览",
+                "- /撤回 [会话名]（/recalls）：已留存的撤回消息记录",
+                "- /统计（/stats）：本地会话、消息、联系人与分片统计",
+            ]
+        )
     return "\n".join(
         [
             "iLink Mobile Assistant (read-only):",
@@ -1319,10 +1368,19 @@ def _format_help_reply() -> str:
 
 
 def _format_stats_reply(
-    data: Any, *, extra_secrets: tuple[str, ...] = ()
+    data: Any, *, extra_secrets: tuple[str, ...] = (), lang: str = "en"
 ) -> str:
+    zh = normalize_ilink_lang(lang) == "zh"
     if not isinstance(data, dict):
-        return f"Stats: {redact_secrets(str(data), extra_secrets=extra_secrets)}"
+        prefix = "统计：" if zh else "Stats: "
+        return f"{prefix}{redact_secrets(str(data), extra_secrets=extra_secrets)}"
+    if zh:
+        return (
+            f"本地统计：会话 {data.get('chats', 0)} 个，"
+            f"消息 {data.get('messages', 0)} 条，"
+            f"联系人 {data.get('contacts', 0)} 位，"
+            f"分片 {data.get('shard_count', 0)} 个"
+        )
     return (
         "Stats: "
         f"chats={data.get('chats', 0)}, "
@@ -1333,19 +1391,24 @@ def _format_stats_reply(
 
 
 def _format_search_reply(
-    query: str, data: Any, *, extra_secrets: tuple[str, ...] = ()
+    query: str, data: Any, *, extra_secrets: tuple[str, ...] = (), lang: str = "en"
 ) -> str:
+    zh = normalize_ilink_lang(lang) == "zh"
     safe_query = sanitize_preview(query, max_len=60, extra_secrets=extra_secrets)
     items = data.get("results", []) if isinstance(data, dict) else data
     if not isinstance(items, list) or not items:
-        return f'Search "{safe_query}": no matches found.'
-    lines = [f'Search "{safe_query}" ({len(items)} shown):']
+        return f'搜索「{safe_query}」：未找到匹配记录。' if zh else f'Search "{safe_query}": no matches found.'
+    lines = [
+        f'搜索「{safe_query}」（显示 {min(len(items), 5)}/{len(items)} 条）：'
+        if zh
+        else f'Search "{safe_query}" ({len(items)} shown):'
+    ]
     for item in items[:5]:
         if not isinstance(item, dict):
             continue
         ts = str(item.get("time") or item.get("create_time") or "").strip()
         sender = sanitize_preview(
-            str(item.get("sender") or item.get("sender_wxid") or "unknown"),
+            str(item.get("sender") or item.get("sender_wxid") or ("未知" if zh else "unknown")),
             max_len=40,
             extra_secrets=extra_secrets,
         )
@@ -1360,8 +1423,9 @@ def _format_search_reply(
 
 
 def _format_unread_reply(
-    data: Any, *, extra_secrets: tuple[str, ...] = ()
+    data: Any, *, extra_secrets: tuple[str, ...] = (), lang: str = "en"
 ) -> str:
+    zh = normalize_ilink_lang(lang) == "zh"
     if isinstance(data, list):
         sessions = data
         total_msgs = sum(int(s.get("unread_count") or 0) for s in sessions if isinstance(s, dict))
@@ -1369,17 +1433,21 @@ def _format_unread_reply(
         sessions = data.get("sessions") or data.get("unread_sessions") or []
         total_msgs = int(data.get("total_unread_messages") or 0)
     else:
-        return "Unread: unexpected response."
+        return "未读查询：返回格式异常。" if zh else "Unread: unexpected response."
 
     if not isinstance(sessions, list) or not sessions:
-        return "Unread: all caught up (0 unread chats)."
+        return "未读消息：已全部清空（0 个未读会话）。" if zh else "Unread: all caught up (0 unread chats)."
 
-    lines = [f"Unread ({len(sessions)} chats, {total_msgs} msgs):"]
+    lines = [
+        f"未读消息（{len(sessions)} 个会话，共 {total_msgs} 条）："
+        if zh
+        else f"Unread ({len(sessions)} chats, {total_msgs} msgs):"
+    ]
     for sess in sessions[:6]:
         if not isinstance(sess, dict):
             continue
         name = sanitize_preview(
-            str(sess.get("display_name") or sess.get("username") or "unknown"),
+            str(sess.get("display_name") or sess.get("username") or ("未知" if zh else "unknown")),
             max_len=36,
             extra_secrets=extra_secrets,
         )
@@ -1404,21 +1472,26 @@ def _format_unread_reply(
 
 
 def _format_open_loops_reply(
-    data: Any, *, extra_secrets: tuple[str, ...] = ()
+    data: Any, *, extra_secrets: tuple[str, ...] = (), lang: str = "en"
 ) -> str:
+    zh = normalize_ilink_lang(lang) == "zh"
     if not isinstance(data, dict):
-        return "Open loops: unexpected response."
+        return "待办事项：返回格式异常。" if zh else "Open loops: unexpected response."
     items = data.get("items") or []
     summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
     if not isinstance(items, list) or not items:
         win = data.get("window_days", 14)
-        return f"Open loops ({win}d): none pending."
+        return f"待办事项（近 {win} 天）：暂无待跟进项。" if zh else f"Open loops ({win}d): none pending."
 
     total = int(summary.get("total") or len(items))
     q_cnt = int(summary.get("unanswered_questions") or 0)
     m_cnt = int(summary.get("group_mentions") or 0)
     c_cnt = int(summary.get("my_commitments") or 0) + int(summary.get("their_commitments") or 0)
-    lines = [f"Open loops ({total}: {q_cnt}Q / {m_cnt}@ / {c_cnt}C):"]
+    lines = [
+        f"待办事项（共 {total} 项：{q_cnt} 提问 / {m_cnt} @提及 / {c_cnt} 承诺）："
+        if zh
+        else f"Open loops ({total}: {q_cnt}Q / {m_cnt}@ / {c_cnt}C):"
+    ]
     for item in items[:5]:
         if not isinstance(item, dict):
             continue
@@ -1449,15 +1522,21 @@ def _format_find_reply(
     *,
     fallback_used: bool = False,
     extra_secrets: tuple[str, ...] = (),
+    lang: str = "en",
 ) -> str:
     if fallback_used:
-        return _format_search_reply(query, data, extra_secrets=extra_secrets)
+        return _format_search_reply(query, data, extra_secrets=extra_secrets, lang=lang)
+    zh = normalize_ilink_lang(lang) == "zh"
     safe_query = sanitize_preview(query, max_len=60, extra_secrets=extra_secrets)
     items = data.get("results", []) if isinstance(data, dict) else []
     if not isinstance(items, list) or not items:
-        return f'Find "{safe_query}": no matches found.'
+        return f'查找「{safe_query}」：未找到匹配结果。' if zh else f'Find "{safe_query}": no matches found.'
     mode = str(data.get("mode") or "index") if isinstance(data, dict) else "index"
-    lines = [f'Find "{safe_query}" ({mode}, {len(items)} shown):']
+    lines = [
+        f'查找「{safe_query}」（{mode}，显示 {min(len(items), 5)}/{len(items)} 条）：'
+        if zh
+        else f'Find "{safe_query}" ({mode}, {len(items)} shown):'
+    ]
     for item in items[:5]:
         if not isinstance(item, dict):
             continue
@@ -1482,21 +1561,27 @@ def _format_summary_reply(
     data: Any,
     *,
     extra_secrets: tuple[str, ...] = (),
+    lang: str = "en",
 ) -> str:
+    zh = normalize_ilink_lang(lang) == "zh"
     safe_label = sanitize_preview(session_label, max_len=48, extra_secrets=extra_secrets)
     msgs = data.get("messages", []) if isinstance(data, dict) else []
     if not isinstance(msgs, list) or not msgs:
-        return f'Summary "{safe_label}": no recent messages.'
+        return f'会话摘要「{safe_label}」：暂无近期消息。' if zh else f'Summary "{safe_label}": no recent messages.'
     total = int(data.get("total") or len(msgs)) if isinstance(data, dict) else len(msgs)
     recent = msgs[-6:]
-    lines = [f'Summary: {safe_label} ({len(recent)}/{total} shown):']
+    lines = [
+        f'会话摘要：{safe_label}（展示最近 {len(recent)}/{total} 条）：'
+        if zh
+        else f'Summary: {safe_label} ({len(recent)}/{total} shown):'
+    ]
     for msg in recent:
         if not isinstance(msg, dict):
             continue
         ts = str(msg.get("time") or msg.get("create_time") or "").strip()
         short_ts = ts[-8:] if len(ts) >= 8 else ts
         sender = sanitize_preview(
-            str(msg.get("sender") or msg.get("sender_wxid") or "unknown"),
+            str(msg.get("sender") or msg.get("sender_wxid") or ("未知" if zh else "unknown")),
             max_len=28,
             extra_secrets=extra_secrets,
         )
@@ -1511,13 +1596,14 @@ def _format_summary_reply(
 
 
 def _format_dossier_reply(
-    name: str, data: Any, *, extra_secrets: tuple[str, ...] = ()
+    name: str, data: Any, *, extra_secrets: tuple[str, ...] = (), lang: str = "en"
 ) -> str:
+    zh = normalize_ilink_lang(lang) == "zh"
     safe_name = sanitize_preview(name, max_len=60, extra_secrets=extra_secrets)
     if not isinstance(data, dict):
-        return f'Dossier "{safe_name}": unexpected response.'
+        return f'联系人档案「{safe_name}」：返回格式异常。' if zh else f'Dossier "{safe_name}": unexpected response.'
     if not data.get("found"):
-        return f'Dossier "{safe_name}": no matching contact found.'
+        return f'联系人档案「{safe_name}」：未找到匹配联系人。' if zh else f'Dossier "{safe_name}": no matching contact found.'
     contact = data.get("contact") if isinstance(data.get("contact"), dict) else {}
     rel = data.get("relationship") if isinstance(data.get("relationship"), dict) else {}
     contact_id = str(contact.get("username") or contact.get("wxid") or "").strip()
@@ -1537,15 +1623,24 @@ def _format_dossier_reply(
     group_cnt = rel.get("shared_group_count")
     if group_cnt is None and isinstance(shared_groups, list):
         group_cnt = len(shared_groups)
-    lines = [
-        f"Dossier: {display} ({contact_id})",
-        f"Window: {data.get('window_days', 90)}d | "
-        f"DMs: {rel.get('dm_count', 0)} | "
-        f"Shared groups: {group_cnt or 0}",
-    ]
+    lines = (
+        [
+            f"联系人档案：{display} ({contact_id})",
+            f"统计周期：近 {data.get('window_days', 90)} 天 | "
+            f"私聊：{rel.get('dm_count', 0)} 条 | "
+            f"共同群：{group_cnt or 0} 个",
+        ]
+        if zh
+        else [
+            f"Dossier: {display} ({contact_id})",
+            f"Window: {data.get('window_days', 90)}d | "
+            f"DMs: {rel.get('dm_count', 0)} | "
+            f"Shared groups: {group_cnt or 0}",
+        ]
+    )
     dms = data.get("direct_messages")
     if isinstance(dms, list) and dms:
-        lines.append("Recent DMs:")
+        lines.append("近期私聊：" if zh else "Recent DMs:")
         for msg in dms[-3:]:
             if isinstance(msg, dict):
                 sender = sanitize_preview(
@@ -1561,7 +1656,7 @@ def _format_dossier_reply(
                 lines.append(f"- {msg.get('time', '')} {sender}: {snippet}")
     recalls = data.get("recalls")
     if isinstance(recalls, list) and recalls:
-        lines.append(f"Recalls: {len(recalls)} recorded")
+        lines.append(f"撤回记录：{len(recalls)} 条" if zh else f"Recalls: {len(recalls)} recorded")
     loops = data.get("open_loops")
     if isinstance(loops, dict):
         unanswered = loops.get("unanswered_questions") or loops.get("unanswered") or loops.get("items") or []
@@ -1572,7 +1667,7 @@ def _format_dossier_reply(
         if isinstance(commitments, list):
             combined.extend(it for it in commitments if isinstance(it, dict))
         if combined:
-            lines.append(f"Open loops ({len(combined)}):")
+            lines.append(f"待跟进事项（{len(combined)}）：" if zh else f"Open loops ({len(combined)}):")
             for item in combined[:2]:
                 snippet = sanitize_preview(
                     str(item.get("text") or ""),
@@ -1585,18 +1680,19 @@ def _format_dossier_reply(
 
 
 def _format_recalls_reply(
-    data: Any, *, extra_secrets: tuple[str, ...] = ()
+    data: Any, *, extra_secrets: tuple[str, ...] = (), lang: str = "en"
 ) -> str:
+    zh = normalize_ilink_lang(lang) == "zh"
     items = data.get("recalls", []) if isinstance(data, dict) else data
     if not isinstance(items, list) or not items:
-        return "Recalls: none recorded."
-    lines = [f"Recalls ({len(items)} shown):"]
+        return "撤回记录：暂无记录。" if zh else "Recalls: none recorded."
+    lines = [f"撤回记录（显示 {min(len(items), 5)}/{len(items)} 条）：" if zh else f"Recalls ({len(items)} shown):"]
     for item in items[:5]:
         if not isinstance(item, dict):
             continue
         ts = str(item.get("time") or item.get("recalled_at") or "").strip()
         sender = sanitize_preview(
-            str(item.get("sender") or item.get("sender_wxid") or "unknown"),
+            str(item.get("sender") or item.get("sender_wxid") or ("未知" if zh else "unknown")),
             max_len=40,
             extra_secrets=extra_secrets,
         )
@@ -1649,10 +1745,14 @@ def handle_owner_command(
         return {"handled": False, "authorized": True, "reason": "not_a_command"}
 
     parts = stripped.split(None, 1)
-    cmd = parts[0].split("@", 1)[0].lower()
+    raw_cmd = parts[0].split("@", 1)[0].lower()
     arg = parts[1].strip() if len(parts) > 1 else ""
-    if cmd not in _OWNER_COMMANDS:
+    cmd, is_zh_alias = _resolve_owner_command(raw_cmd)
+    if cmd is None:
         return {"handled": False, "authorized": True, "reason": "unknown_command"}
+
+    eff_lang = "zh" if (is_zh_alias or config.lang == "zh") else "en"
+    zh = eff_lang == "zh"
 
     secrets_to_strip = tuple(
         s for s in (config.mcp_api_token, client.bot_token if client else "") if s
@@ -1661,13 +1761,13 @@ def handle_owner_command(
     reply_text: str
     try:
         if cmd == "/help":
-            reply_text = _format_help_reply()
+            reply_text = _format_help_reply(lang=eff_lang)
         elif cmd == "/stats":
             code, payload = _mcp_get_json(config, "/api/stats")
             if code != 200:
-                reply_text = f"MCP /api/stats failed: HTTP {code}"
+                reply_text = f"本地统计查询失败：HTTP {code}" if zh else f"MCP /api/stats failed: HTTP {code}"
             else:
-                reply_text = _format_stats_reply(payload, extra_secrets=secrets_to_strip)
+                reply_text = _format_stats_reply(payload, extra_secrets=secrets_to_strip, lang=eff_lang)
         elif cmd == "/unread":
             eff_lim = 10
             if arg:
@@ -1676,19 +1776,23 @@ def handle_owner_command(
                 except ValueError:
                     eff_lim = 0
             if eff_lim <= 0:
-                reply_text = "Usage: /unread [limit]"
+                reply_text = "用法：/未读 [数量]（或 /unread [limit]）" if zh else "Usage: /unread [limit]"
             else:
                 code, payload = _mcp_get_json(
                     config,
                     f"/api/unread?limit={eff_lim}&preview_messages=2&compact=true",
                 )
                 if code == 404:
-                    reply_text = "Unread endpoint (/api/unread) is not available on local MCP API."
+                    reply_text = (
+                        "本地 MCP API 未启用未读接口（/api/unread）。"
+                        if zh
+                        else "Unread endpoint (/api/unread) is not available on local MCP API."
+                    )
                 elif code != 200:
-                    reply_text = f"MCP /api/unread failed: HTTP {code}"
+                    reply_text = f"未读查询失败：HTTP {code}" if zh else f"MCP /api/unread failed: HTTP {code}"
                 else:
                     reply_text = _format_unread_reply(
-                        payload, extra_secrets=secrets_to_strip
+                        payload, extra_secrets=secrets_to_strip, lang=eff_lang
                     )
         elif cmd in ("/open-loops", "/loops"):
             eff_days = 14
@@ -1698,34 +1802,38 @@ def handle_owner_command(
                 except ValueError:
                     eff_days = 0
             if eff_days <= 0:
-                reply_text = f"Usage: {cmd} [days]"
+                reply_text = "用法：/待办 [天数]（或 /open-loops [days]）" if zh else f"Usage: {cmd} [days]"
             else:
                 code, payload = _mcp_get_json(
                     config, f"/api/open-loops?days={eff_days}&limit=10"
                 )
                 if code == 404:
-                    reply_text = "Open loops endpoint (/api/open-loops) is not available on local MCP API."
+                    reply_text = (
+                        "本地 MCP API 未启用待办接口（/api/open-loops）。"
+                        if zh
+                        else "Open loops endpoint (/api/open-loops) is not available on local MCP API."
+                    )
                 elif code != 200:
-                    reply_text = f"MCP /api/open-loops failed: HTTP {code}"
+                    reply_text = f"待办查询失败：HTTP {code}" if zh else f"MCP /api/open-loops failed: HTTP {code}"
                 else:
                     reply_text = _format_open_loops_reply(
-                        payload, extra_secrets=secrets_to_strip
+                        payload, extra_secrets=secrets_to_strip, lang=eff_lang
                     )
         elif cmd == "/search":
             if not arg:
-                reply_text = "Usage: /search <query>"
+                reply_text = "用法：/搜索 <关键词>（或 /search <query>）" if zh else "Usage: /search <query>"
             else:
                 q = urllib.parse.quote(arg)
                 code, payload = _mcp_get_json(config, f"/api/search?q={q}&limit=10")
                 if code != 200:
-                    reply_text = f"MCP /api/search failed: HTTP {code}"
+                    reply_text = f"搜索失败：HTTP {code}" if zh else f"MCP /api/search failed: HTTP {code}"
                 else:
                     reply_text = _format_search_reply(
-                        arg, payload, extra_secrets=secrets_to_strip
+                        arg, payload, extra_secrets=secrets_to_strip, lang=eff_lang
                     )
         elif cmd == "/find":
             if not arg:
-                reply_text = "Usage: /find <query>"
+                reply_text = "用法：/查找 <关键词>（或 /find <query>）" if zh else "Usage: /find <query>"
             else:
                 q = urllib.parse.quote(arg)
                 code, payload = _mcp_get_json(
@@ -1743,33 +1851,41 @@ def handle_owner_command(
                 if need_fallback:
                     fb_code, fb_payload = _mcp_get_json(config, f"/api/search?q={q}&limit=8")
                     if fb_code != 200:
-                        reply_text = f"MCP /api/search failed: HTTP {fb_code}"
+                        reply_text = f"搜索失败：HTTP {fb_code}" if zh else f"MCP /api/search failed: HTTP {fb_code}"
                     else:
                         reply_text = _format_find_reply(
-                            arg, fb_payload, fallback_used=True, extra_secrets=secrets_to_strip
+                            arg, fb_payload, fallback_used=True, extra_secrets=secrets_to_strip, lang=eff_lang
                         )
                 elif code != 200:
-                    reply_text = f"MCP /api/index/search failed: HTTP {code}"
+                    reply_text = f"索引搜索失败：HTTP {code}" if zh else f"MCP /api/index/search failed: HTTP {code}"
                 else:
                     reply_text = _format_find_reply(
-                        arg, payload, fallback_used=False, extra_secrets=secrets_to_strip
+                        arg, payload, fallback_used=False, extra_secrets=secrets_to_strip, lang=eff_lang
                     )
         elif cmd == "/summary":
             if not arg:
-                reply_text = "Usage: /summary <chat>"
+                reply_text = "用法：/总结 <会话名>（或 /summary <chat>）" if zh else "Usage: /summary <chat>"
             else:
                 q = urllib.parse.quote(arg)
                 r_code, r_payload = _mcp_get_json(
                     config, f"/api/sessions/resolve?q={q}&limit=3"
                 )
                 if r_code != 200 or not isinstance(r_payload, dict):
-                    reply_text = f"MCP /api/sessions/resolve failed: HTTP {r_code}"
+                    reply_text = f"会话匹配失败：HTTP {r_code}" if zh else f"MCP /api/sessions/resolve failed: HTTP {r_code}"
                 elif not r_payload.get("found"):
                     safe_arg = sanitize_preview(arg, max_len=48, extra_secrets=secrets_to_strip)
-                    reply_text = f'Summary "{safe_arg}": no matching session found.'
+                    reply_text = (
+                        f'会话摘要「{safe_arg}」：未找到匹配会话。'
+                        if zh
+                        else f'Summary "{safe_arg}": no matching session found.'
+                    )
                 elif r_payload.get("ambiguous") and not r_payload.get("session"):
                     cands = r_payload.get("candidates") or []
-                    cand_lines = ["Multiple matching chats; specify name or id:"]
+                    cand_lines = [
+                        "匹配到多个会话，请指定更准确的名称或 ID："
+                        if zh
+                        else "Multiple matching chats; specify name or id:"
+                    ]
                     for c in cands[:3]:
                         if isinstance(c, dict):
                             cname = sanitize_preview(
@@ -1793,24 +1909,24 @@ def handle_owner_command(
                         f"/api/chats/{sess_q}/messages?latest=true&limit=15&compact=true",
                     )
                     if m_code != 200:
-                        reply_text = f"MCP /api/chats/.../messages failed: HTTP {m_code}"
+                        reply_text = f"消息读取失败：HTTP {m_code}" if zh else f"MCP /api/chats/.../messages failed: HTTP {m_code}"
                     else:
                         reply_text = _format_summary_reply(
-                            disp_label, m_payload, extra_secrets=secrets_to_strip
+                            disp_label, m_payload, extra_secrets=secrets_to_strip, lang=eff_lang
                         )
         elif cmd == "/dossier":
             if not arg:
-                reply_text = "Usage: /dossier <name>"
+                reply_text = "用法：/档案 <联系人>（或 /dossier <name>）" if zh else "Usage: /dossier <name>"
             else:
                 contact = urllib.parse.quote(arg, safe="")
                 code, payload = _mcp_get_json(
                     config, f"/api/dossier/{contact}?days=90&max_messages=20"
                 )
                 if code != 200:
-                    reply_text = f"MCP /api/dossier failed: HTTP {code}"
+                    reply_text = f"联系人档案查询失败：HTTP {code}" if zh else f"MCP /api/dossier failed: HTTP {code}"
                 else:
                     reply_text = _format_dossier_reply(
-                        arg, payload, extra_secrets=secrets_to_strip
+                        arg, payload, extra_secrets=secrets_to_strip, lang=eff_lang
                     )
         else:  # /recalls
             qs = "?limit=10"
@@ -1818,15 +1934,20 @@ def handle_owner_command(
                 qs += f"&chatroom={urllib.parse.quote(arg)}"
             code, payload = _mcp_get_json(config, f"/api/recalls{qs}")
             if code == 404:
-                reply_text = "Recalls endpoint (/api/recalls) is not available on local MCP API."
+                reply_text = (
+                    "本地 MCP API 未启用撤回接口（/api/recalls）。"
+                    if zh
+                    else "Recalls endpoint (/api/recalls) is not available on local MCP API."
+                )
             elif code != 200:
-                reply_text = f"MCP /api/recalls failed: HTTP {code}"
+                reply_text = f"撤回记录查询失败：HTTP {code}" if zh else f"MCP /api/recalls failed: HTTP {code}"
             else:
                 reply_text = _format_recalls_reply(
-                    payload, extra_secrets=secrets_to_strip
+                    payload, extra_secrets=secrets_to_strip, lang=eff_lang
                 )
     except Exception as exc:
-        reply_text = f"MCP query error: {redact_secrets(repr(exc), extra_secrets=secrets_to_strip)}"
+        err_prefix = "本地 MCP 查询异常：" if zh else "MCP query error: "
+        reply_text = f"{err_prefix}{redact_secrets(repr(exc), extra_secrets=secrets_to_strip)}"
 
     redacted = redact_secrets(reply_text, extra_secrets=secrets_to_strip)
     safe_reply = _ensure_safe_plain_reply(redacted)
@@ -1965,7 +2086,8 @@ def process_ilink_message(
     stripped = text.lstrip()
     if stripped.startswith("/"):
         cmd = stripped.split(None, 1)[0].split("@", 1)[0].lower()
-        if cmd in _OWNER_COMMANDS:
+        canonical_cmd, _ = _resolve_owner_command(cmd)
+        if canonical_cmd is not None:
             if client is not None and client.is_authenticated:
                 try:
                     client.send_typing(sender_id, typing=True)
