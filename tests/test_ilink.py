@@ -1393,8 +1393,55 @@ class TestILink(unittest.TestCase):
             self.assertIn("Shared groups: 2", formatted)
             self.assertIn("Open loops (2):", formatted)
             self.assertIn("When is demo?", formatted)
+
+            formatted_zh = _format_dossier_reply("Bob", real_payload, lang="zh")
+            self.assertIn("联系人档案：RealBob (contact_real_01)", formatted_zh)
+            self.assertIn("共同群：2 个", formatted_zh)
+            self.assertIn("待跟进事项（2）：", formatted_zh)
         finally:
             mock_mcp.close()
+
+    def test_chinese_owner_commands_and_ilink_lang_zh(self) -> None:
+        cfg_zh = ILinkConfig.from_env({"ILINK_LANG": "zh-CN"})
+        self.assertEqual(cfg_zh.lang, "zh")
+        cfg_en = ILinkConfig.from_env({})
+        self.assertEqual(cfg_en.lang, "en")
+
+        with tempfile.TemporaryDirectory() as td:
+            guard = SendGuard(
+                GuardConfig(
+                    state_file=os.path.join(td, "guard.sqlite"),
+                    allowed_targets=("owner_zh@im.wechat",),
+                    min_target_interval=0,
+                    min_global_interval=0,
+                )
+            )
+            try:
+                # English /help with ILINK_LANG=zh returns Chinese help
+                r_zh = handle_owner_command(
+                    "owner_zh@im.wechat",
+                    "/help",
+                    config=cfg_zh,
+                    guard=guard,
+                    send_reply=False,
+                )
+                self.assertTrue(r_zh["handled"])
+                self.assertIn("微信本地只读助手", r_zh["reply"])
+                self.assertIn("/未读", r_zh["reply"])
+
+                # Chinese alias /帮助 auto-replies in Chinese even under default en config
+                r_alias = handle_owner_command(
+                    "owner_zh@im.wechat",
+                    "/帮助",
+                    config=cfg_en,
+                    guard=guard,
+                    send_reply=False,
+                )
+                self.assertTrue(r_alias["handled"])
+                self.assertEqual(r_alias["command"], "/help")
+                self.assertIn("微信本地只读助手", r_alias["reply"])
+            finally:
+                guard.close()
 
 
 if __name__ == "__main__":
