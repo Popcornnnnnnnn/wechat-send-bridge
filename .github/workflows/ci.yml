@@ -38,13 +38,13 @@ jobs:
           if git diff --quiet --no-renames "$BASE" HEAD -- ':!docs/' ':!README.md' ':!AGENTS.md' ':!SAFETY.md' ':!src/wxsend.m' ':!Makefile'; then
             echo "skip_windows=true" >> "$GITHUB_OUTPUT"
           fi
-      - name: Test POSIX iLink behavior when skipping macOS
-        if: steps.scope.outputs.skip_mac == 'true' && steps.scope.outputs.skip_windows != 'true'
-        run: PYTHONPATH=src python3 -B -m unittest discover -s tests -p test_ilink.py
       - name: Check all files for sensitive data and prohibited artifacts
         run: |
           make sanitize
           python3 -B -m unittest discover -s tests -p test_sanitization.py
+      - name: Test POSIX iLink behavior when skipping macOS
+        if: steps.scope.outputs.skip_mac == 'true' && steps.scope.outputs.skip_windows != 'true'
+        run: PYTHONPATH=src python3 -B -m unittest discover -s tests -p test_ilink.py
 
   build-test-sanitize:
     needs: changes
