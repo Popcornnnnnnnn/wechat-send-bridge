@@ -3,26 +3,67 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      skip_mac: ${{ steps.scope.outputs.skip_mac }}
+      skip_windows: ${{ steps.scope.outputs.skip_windows }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+      - id: scope
+        if: github.ref_type != 'tag'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # Manual runs and missing history keep all checks enabled.
+          git cat-file -e "$BASE^{commit}" 2>/dev/null || exit 0
+          if git diff --quiet --no-renames "$BASE" HEAD -- ':!docs/' ':!README.md' ':!AGENTS.md' ':!SAFETY.md' ':!src/ilink.py' ':!tests/test_ilink.py'; then
+            echo "skip_mac=true" >> "$GITHUB_OUTPUT"
+          fi
+          if git diff --quiet --no-renames "$BASE" HEAD -- ':!docs/' ':!README.md' ':!AGENTS.md' ':!SAFETY.md' ':!src/wxsend.m' ':!Makefile'; then
+            echo "skip_windows=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check all files for sensitive data and prohibited artifacts
+        run: |
+          make sanitize
+          python3 -B -m unittest discover -s tests -p test_sanitization.py
+      - name: Test POSIX iLink behavior when skipping macOS
+        if: steps.scope.outputs.skip_mac == 'true' && steps.scope.outputs.skip_windows != 'true'
+        run: PYTHONPATH=src python3 -B -m unittest discover -s tests -p test_ilink.py
+
   build-test-sanitize:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.skip_mac != 'true') }}
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Build wxsend
         run: make clean && make
       - name: Run unit tests
         run: make test
-      - name: Run sanitization checks
-        run: make sanitize
 
   test-windows:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.skip_windows != 'true') }}
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Run unit tests (including sanitization)
